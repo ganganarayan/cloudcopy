@@ -1,0 +1,15 @@
+# Cloud Copy reverse proxy for the Oracle Cloud VM.
+#
+# Caddy terminates HTTPS (obtaining and renewing a Let's Encrypt certificate
+# automatically) and forwards to the app on loopback 8080. WebSocket upgrades
+# for live progress at /api/v1/ws pass through with no extra config.
+#
+# Replace the hostname below with your PUBLIC_URL host (no scheme, no slash).
+# A real domain or a free DuckDNS subdomain is the reliable choice. A
+# <dash-ip>.nip.io host also works for a quick start, but Let's Encrypt
+# rate-limits nip.io, so a certificate can occasionally be refused.
+
+cloudcopy.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080
+}

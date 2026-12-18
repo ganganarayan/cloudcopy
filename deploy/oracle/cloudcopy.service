@@ -1,0 +1,27 @@
+# systemd unit for Cloud Copy. Installed and enabled by setup.sh.
+# Restart=always plus the app's boot recovery means a crash or reboot resumes
+# every in-flight file from its last checkpoint, which is what makes a multi-day
+# 3 TB run safe on a single VM.
+
+[Unit]
+Description=Cloud Copy (MEGA to Google Drive transfer engine)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudcopy
+WorkingDirectory=/opt/cloudcopy
+EnvironmentFile=/opt/cloudcopy/.env
+ExecStart=/usr/bin/node apps/server/dist/index.js
+Restart=always
+RestartSec=5
+# The app checkpoints and flushes on SIGTERM, so give it room to exit cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cloudcopy
+
+[Install]
+WantedBy=multi-user.target
