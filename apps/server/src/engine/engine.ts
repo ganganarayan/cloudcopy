@@ -64,6 +64,8 @@ export class TransferEngine {
   private poll: NodeJS.Timeout | null = null;
   private active = new Map<string, { ac: AbortController; jobId: string }>();
   private pausedJobs = new Set<string>();
+  /** accountId -> last time we notified about its daily cap, to avoid spamming. */
+  private capNotified = new Map<string, number>();
 
   constructor(
     private readonly config: AppConfig,
@@ -328,6 +330,14 @@ export class TransferEngine {
 
   private async pump(): Promise<void> {
     if (!this.running) return;
+    // Reset any destination account whose 24h window has elapsed, so jobs that
+    // were paused at the daily cap become claimable again automatically.
+    await this.db
+      .execute(
+        sql`UPDATE provider_accounts SET uploaded_24h = 0, uploaded_24h_reset_at = now() + interval '24 hours'
+            WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now() AND uploaded_24h > 0`,
+      )
+      .catch(() => undefined);
     while (this.running && this.active.size < this.config.engine.maxFiles) {
       const file = await this.claimNextFile();
       if (!file) break;
@@ -350,7 +360,11 @@ export class TransferEngine {
       WHERE id = (
         SELECT jf.id FROM job_files jf
         JOIN jobs j ON j.id = jf.job_id AND j.state = 'running'
+        JOIN provider_accounts pa ON pa.id = j.dest_account_id
         WHERE jf.state = 'pending' AND jf.paused = false
+          AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
+               OR pa.uploaded_24h_reset_at IS NULL
+               OR pa.uploaded_24h_reset_at <= now())
         ORDER BY j.created_at, jf.source_path
         FOR UPDATE SKIP LOCKED
         LIMIT 1
@@ -423,8 +437,21 @@ export class TransferEngine {
         if (result.done) {
           destFileId = result.file.id;
           destMd5 = result.file.checksum?.value;
+          await this.addAccountUsage(job.destAccountId, chunk.length);
         } else {
           await this.checkpoint(file.id, session.sessionUri, offset, job.id, chunk.length);
+          // Count this chunk against the destination account's daily cap. If the
+          // account just crossed the cap, stop here and requeue: the file keeps
+          // its checkpoint and resumes automatically once the 24h window resets.
+          const usage = await this.addAccountUsage(job.destAccountId, chunk.length);
+          if (usage.capped) {
+            await this.db
+              .update(jobFiles)
+              .set({ state: 'pending', claimedBy: null, updatedAt: new Date() })
+              .where(eq(jobFiles.id, file.id));
+            await this.notifyCap(job.id, job.userId, job.destAccountId, usage.resetAt);
+            return;
+          }
         }
 
         const now = Date.now();
@@ -467,6 +494,48 @@ export class TransferEngine {
       }
       await this.handleFileError(file, job.userId, err);
     }
+  }
+
+  /**
+   * Add bytes to a destination account's rolling 24h upload counter and report
+   * whether it has now reached the daily cap. The window resets 24h after the
+   * first upload in it; an elapsed window restarts from these bytes.
+   */
+  private async addAccountUsage(
+    accountId: string,
+    bytes: number,
+  ): Promise<{ capped: boolean; resetAt: Date | null }> {
+    const cap = this.config.engine.destDailyCapBytes;
+    const res = await this.db.execute(sql`
+      UPDATE provider_accounts SET
+        uploaded_24h = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
+                            THEN ${bytes} ELSE uploaded_24h + ${bytes} END,
+        uploaded_24h_reset_at = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
+                            THEN now() + interval '24 hours' ELSE uploaded_24h_reset_at END
+      WHERE id = ${accountId}
+      RETURNING uploaded_24h AS uploaded, uploaded_24h_reset_at AS reset_at
+    `);
+    const row = res.rows[0];
+    if (!row) return { capped: false, resetAt: null };
+    const uploaded = Number(row.uploaded);
+    const resetAt = row.reset_at ? new Date(row.reset_at as string) : null;
+    const capped = uploaded >= cap && resetAt !== null && resetAt.getTime() > Date.now();
+    return { capped, resetAt };
+  }
+
+  /** Notify (at most twice an hour per account) that uploads paused at the daily cap. */
+  private async notifyCap(jobId: string, userId: string, accountId: string, resetAt: Date | null): Promise<void> {
+    const last = this.capNotified.get(accountId) ?? 0;
+    if (Date.now() - last < 30 * 60 * 1000) return;
+    this.capNotified.set(accountId, Date.now());
+    const capGb = Math.round(this.config.engine.destDailyCapBytes / 1_000_000_000);
+    this.log.warn(
+      'engine',
+      'destination daily cap reached, pausing its uploads until the window resets',
+      { capGb, resumesAt: resetAt?.toISOString() },
+      { jobId },
+    );
+    await this.events.append('ProviderQuotaHit', { jobId, accountId, capGb, resumesAt: resetAt?.toISOString() }, userId);
   }
 
   /** For move jobs: delete the source file once the copy is verified. */

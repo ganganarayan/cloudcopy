@@ -40,6 +40,12 @@ const envSchema = z.object({
       message: `ENGINE_CHUNK_SIZE must be a multiple of ${CHUNK_SIZE_MULTIPLE}`,
     }),
   ENGINE_MEMORY_BUDGET_MB: z.coerce.number().int().min(64).default(384),
+  /**
+   * Per-destination-account daily upload cap, in decimal GB. Set below Google
+   * Drive's 750 GB/day so we pause before hitting the hard limit. Decimal GB
+   * (x1e9) keeps us safely under whichever unit Google means.
+   */
+  ENGINE_DEST_DAILY_CAP_GB: z.coerce.number().positive().default(730),
 });
 
 export interface AppConfig extends z.infer<typeof envSchema> {
@@ -51,6 +57,8 @@ export interface AppConfig extends z.infer<typeof envSchema> {
     memoryBudgetMb: number;
     /** True when ENGINE_CHUNKS_PER_FILE was reduced to fit the budget. */
     clamped: boolean;
+    /** Per-destination-account daily upload cap in bytes. */
+    destDailyCapBytes: number;
   };
 }
 
@@ -81,6 +89,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       chunkSize: parsed.ENGINE_CHUNK_SIZE,
       memoryBudgetMb: parsed.ENGINE_MEMORY_BUDGET_MB,
       clamped,
+      destDailyCapBytes: Math.round(parsed.ENGINE_DEST_DAILY_CAP_GB * 1_000_000_000),
     },
   };
 }

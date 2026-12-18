@@ -240,4 +240,66 @@ describe('transfer engine (fake providers)', () => {
       await engine.stop();
     }
   });
+
+  it('pauses at the destination daily cap and resumes after the window resets', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    const size = 300_000;
+    source.addFile('cap1', size, 55);
+
+    const capConfig = { ...config, engine: { ...config.engine, destDailyCapBytes: 500_000 } };
+    const registry = new FakeRegistry(
+      new Map<string, CloudProvider>([
+        [sourceAccountId, source],
+        [destAccountId, dest],
+      ]),
+    );
+    const engine = new TransferEngine(
+      capConfig,
+      handle.db,
+      new LogService(handle.db, { level: 'silent' }),
+      new EventService(handle.db),
+      new ProgressBus(),
+      createMetrics(),
+      registry,
+    );
+
+    // Pre-load the destination account just under the cap so the first chunk crosses it.
+    await handle.db
+      .update(providerAccounts)
+      .set({ uploaded24h: 400_000, uploaded24hResetAt: new Date(Date.now() + 24 * 3600 * 1000) })
+      .where(eq(providerAccounts.id, destAccountId));
+
+    await engine.start();
+    try {
+      const jobId = await engine.createJob({
+        userId,
+        name: 'cap',
+        sourceAccountId,
+        destAccountId,
+        sourceSelection: [{ nodeId: 'cap1', path: 'cap1.bin', isFolder: false }],
+        destFolderId: 'dest-root',
+      });
+      // Crosses the cap on the first chunk, so it must not complete yet.
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(await jobState(jobId)).not.toBe('completed');
+      const [acct] = await handle.db.select().from(providerAccounts).where(eq(providerAccounts.id, destAccountId));
+      expect(Number(acct!.uploaded24h)).toBeGreaterThanOrEqual(500_000);
+
+      // Simulate the 24h window elapsing; the engine resets the counter and resumes.
+      await handle.db
+        .update(providerAccounts)
+        .set({ uploaded24hResetAt: new Date(Date.now() - 3600 * 1000) })
+        .where(eq(providerAccounts.id, destAccountId));
+      await poll(() => jobState(jobId), (s) => s === 'completed' || s === 'failed', 20_000);
+      expect(await jobState(jobId)).toBe('completed');
+
+      const upload = [...dest.uploads.values()][0]!;
+      expect(createHash('md5').update(upload.received).digest('hex')).toBe(
+        createHash('md5').update(genBytes(size, 55)).digest('hex'),
+      );
+    } finally {
+      await engine.stop();
+    }
+  });
 });
