@@ -76,6 +76,12 @@ export interface User {
   role: 'super_admin' | 'user';
 }
 
+export interface PendingUser {
+  id: string;
+  email: string;
+  displayName: string | null;
+}
+
 export interface ServerList {
   /** The cloud this copy of the app runs on, when it is one of the known ones. */
   current: string | null;
@@ -109,6 +115,11 @@ export const api = {
     postJson('/auth/login', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
   setup: (input: { code: string; displayName: string; email: string; password: string }) =>
     postJson('/auth/setup', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
+  signUp: (input: { displayName: string; email: string; password: string }) =>
+    postJson('/auth/signup', input).then((r) => json<{ ok: boolean }>(r)),
+  pendingUsers: () => fetch(`${base}/users/pending`).then((r) => json<{ users: PendingUser[] }>(r)).then((d) => d.users),
+  decideUser: (id: string, action: 'approve' | 'decline') =>
+    fetch(`${base}/users/${id}/${action}`, { method: 'POST' }).then((r) => json(r)),
   logout: () => fetch(`${base}/auth/logout`, { method: 'POST' }).then((r) => json(r)),
   listServers: () => fetch(`${base}/servers`).then((r) => json<ServerList>(r)),
   saveServer: (kind: string, url: string) =>

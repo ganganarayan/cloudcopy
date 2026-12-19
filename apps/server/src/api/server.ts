@@ -18,6 +18,7 @@ import { registerAccountRoutes } from './routes/accounts.routes.js';
 import { registerBrowseRoutes } from './routes/browse.routes.js';
 import { registerJobRoutes } from './routes/jobs.routes.js';
 import { registerWsRoutes } from './routes/ws.routes.js';
+import { registerUserRoutes } from './routes/users.routes.js';
 import { registerServerRoutes } from './routes/servers.routes.js';
 
 export interface AppContext {
@@ -86,6 +87,7 @@ export async function buildServer(ctx: AppContext) {
       registerJobRoutes(api, ctx);
       registerWsRoutes(api, ctx);
       registerServerRoutes(api, ctx);
+      registerUserRoutes(api, ctx);
     },
     { prefix: '/api/v1' },
   );

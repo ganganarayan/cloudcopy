@@ -96,13 +96,13 @@ export const users = pgTable(
     avatarUrl: text('avatar_url'),
     /** Platform-wide role. super_admin sits above every tenant. */
     role: text('role').$type<'super_admin' | 'user'>().notNull().default('user'),
-    status: text('status').$type<'active' | 'disabled'>().notNull().default('active'),
+    status: text('status').$type<'active' | 'pending' | 'disabled'>().notNull().default('active'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
   },
   (t) => [
     check('ck_users_role', sql`${t.role} IN ('super_admin','user')`),
-    check('ck_users_status', sql`${t.status} IN ('active','disabled')`),
+    check('ck_users_status', sql`${t.status} IN ('active','pending','disabled')`),
   ],
 );
 

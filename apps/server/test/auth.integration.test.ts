@@ -99,7 +99,7 @@ const get = (url: string, c?: string) =>
 
 describe('super admin and logins', () => {
   it('closes every data route to strangers', async () => {
-    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/servers', '/ws']) {
+    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/servers', '/users/pending', '/ws']) {
       expect((await get(url)).statusCode, url).toBe(401);
     }
     expect((await get('/accounts', 'cc_session=made-up')).statusCode).toBe(401);
@@ -166,6 +166,33 @@ describe('super admin and logins', () => {
       payload: { name: 'x', sourceAccountId: account!.id, destAccountId: legacyAccountId, sourceSelection: [{ nodeId: 'n', path: 'p', isFolder: false }], destFolderId: 'root' },
     });
     expect(create.statusCode).toBe(404);
+  });
+
+  it('lets someone sign up, but in only after the super admin approves', async () => {
+    const person = { displayName: 'New', email: 'New@Example.com', password: randomBytes(12).toString('hex') };
+    const at = '10.0.0.7';
+    const asAdmin = (url: string) => app.inject({ method: 'POST', url: `/api/v1${url}`, headers: { cookie } });
+    expect((await post('/auth/signup', { ...person, password: 'short' }, at)).statusCode).toBe(400);
+    const first = await post('/auth/signup', { ...person, role: 'super_admin', status: 'active' }, at);
+    expect(first.json()).toEqual({ ok: true });
+    // Same answer for a known email, and the existing login is untouched.
+    expect((await post('/auth/signup', { ...person, email: admin.email }, at)).json()).toEqual({ ok: true });
+    expect((await post('/auth/login', admin, at)).statusCode).toBe(200);
+
+    expect((await post('/auth/login', person, at)).statusCode).toBe(403);
+    expect((await post('/auth/login', { ...person, password: 'wrong' }, at)).statusCode).toBe(401);
+
+    const pending = (await get('/users/pending', cookie)).json().users;
+    expect(pending.map((u: { email: string }) => u.email)).toEqual(['new@example.com']);
+    expect((await asAdmin(`/users/${ownerId}/decline`)).statusCode).toBe(404); // only waiting ones
+    expect((await asAdmin(`/users/${pending[0].id}/approve`)).statusCode).toBe(200);
+
+    const login = await post('/auth/login', person, at);
+    expect(login.json().user.role).toBe('user');
+    const theirs = String(login.headers['set-cookie']).split(';')[0]!;
+    expect((await get('/accounts', theirs)).json()).toEqual({ accounts: [] });
+    expect((await get('/users/pending', theirs)).statusCode).toBe(403);
+    expect((await app.inject({ method: 'PUT', url: '/api/v1/servers/google', headers: { cookie: theirs }, payload: { url: 'https://x.example' } })).statusCode).toBe(403);
   });
 
   it('keeps the addresses of the transfer servers, as bare https origins', async () => {

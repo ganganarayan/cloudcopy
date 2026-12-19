@@ -11,6 +11,7 @@ import {
   type User,
 } from './api.js';
 import { FolderPane, type Selected } from './FolderPane.js';
+import { AccessRequests } from './AccessRequests.js';
 import { ServerPicker } from './ServerPicker.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -186,6 +187,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
       </header>
 
       <main className="max-w-6xl mx-auto p-6 space-y-8">
+        {user.role === 'super_admin' && <AccessRequests onToast={setToast} />}
         <Accounts
           megaAccounts={megaAccounts}
           driveAccounts={driveAccounts}

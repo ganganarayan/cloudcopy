@@ -1,17 +1,26 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, SIGNED_OUT_EVENT, type User } from './api.js';
 import { App } from './App.js';
+import { Landing, SiteFooter } from './Landing.js';
 
-type State = { kind: 'loading' } | { kind: 'error' } | { kind: 'setup' } | { kind: 'login' } | { kind: 'in'; user: User };
+type Mode = 'setup' | 'login' | 'signup';
+type State = { kind: 'loading' } | { kind: 'error' } | { kind: 'home' } | { kind: Mode } | { kind: 'in'; user: User };
 
-/** Shows the app only to someone signed in; otherwise first-time setup or sign-in. */
+/** What a visitor who is not signed in sees at this address. */
+function signedOutView(needsSetup: boolean): 'home' | Mode {
+  const page = { '/signin': 'login', '/signup': 'signup' }[location.pathname] as Mode | undefined;
+  if (!page) return 'home';
+  return needsSetup ? 'setup' : page; // nobody can sign in or up before the first super admin exists
+}
+
+/** Shows the app only to someone signed in; otherwise the home page, sign-in, sign-up or first-time setup. */
 export function AuthGate() {
   const [state, setState] = useState<State>({ kind: 'loading' });
 
   const load = () =>
     api
       .authState()
-      .then(({ user, needsSetup }) => setState(user ? { kind: 'in', user } : { kind: needsSetup ? 'setup' : 'login' }))
+      .then(({ user, needsSetup }) => setState(user ? { kind: 'in', user } : { kind: signedOutView(needsSetup) }))
       .catch(() => setState({ kind: 'error' }));
 
   useEffect(() => {
@@ -33,13 +42,26 @@ export function AuthGate() {
     );
   }
   if (state.kind === 'in') {
-    const signOut = () => void api.logout().then(() => setState({ kind: 'login' }), () => setState({ kind: 'error' }));
+    const signOut = () => void api.logout().then(() => setState({ kind: 'home' }), () => setState({ kind: 'error' }));
     return <App user={state.user} onSignOut={signOut} />;
   }
-  return <AuthForm key={state.kind} setup={state.kind === 'setup'} onDone={(user) => setState({ kind: 'in', user })} />;
+  if (state.kind === 'home') return <Landing />;
+  const enter = (user: User) => {
+    history.replaceState({}, '', '/');
+    setState({ kind: 'in', user });
+  };
+  return <AuthForm key={state.kind} mode={state.kind} onDone={enter} />;
 }
 
-function AuthForm({ setup, onDone }: { setup: boolean; onDone: (user: User) => void }) {
+const TEXT = {
+  setup: { title: 'Create the super admin', button: 'Create super admin' },
+  login: { title: 'Sign in to Cloud Copy', button: 'Sign in' },
+  signup: { title: 'Sign up for Cloud Copy', button: 'Sign up' },
+} as const;
+
+function AuthForm({ mode, onDone }: { mode: Mode; onDone: (user: User) => void }) {
+  const isNew = mode !== 'login';
+  const [requested, setRequested] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -51,33 +73,56 @@ function AuthForm({ setup, onDone }: { setup: boolean; onDone: (user: User) => v
     setError(null);
     try {
       const login = { email: get('email'), password: get('password') };
-      onDone(await (setup ? api.setup({ ...login, code: get('code'), displayName: get('displayName') }) : api.login(login)));
+      if (mode === 'signup') {
+        await api.signUp({ ...login, displayName: get('displayName') });
+        setRequested(true);
+        return;
+      }
+      onDone(await (mode === 'setup' ? api.setup({ ...login, code: get('code'), displayName: get('displayName') }) : api.login(login)));
     } catch (err) {
       setError((err as Error).message);
       setBusy(false);
     }
   };
 
+  if (requested) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div role="status" className="w-full max-w-sm space-y-3 border border-slate-700 rounded-lg p-6 bg-slate-900/40">
+          <h1 className="text-lg font-semibold">Request received</h1>
+          <p className="text-sm text-slate-300">
+            The owner of Cloud Copy approves each new account. Once yours is approved, sign in with the email and password you just chose.
+          </p>
+          <a className="inline-block text-sm underline hover:text-slate-200" href="/">Back to the home page</a>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen flex items-center justify-center p-6">
+    <div className="min-h-screen flex flex-col">
+      <div className="flex-1 flex items-center justify-center p-6">
       <form onSubmit={submit} className="w-full max-w-sm space-y-4 border border-slate-700 rounded-lg p-6 bg-slate-900/40">
-        <h1 className="text-lg font-semibold">{setup ? 'Create the super admin' : 'Sign in to Cloud Copy'}</h1>
-        {setup && (
+        <h1 className="text-lg font-semibold">{TEXT[mode].title}</h1>
+        {mode === 'setup' && (
           <>
             <p className="text-sm text-slate-400">
               The setup code is printed in the server log when Cloud Copy starts. Existing accounts and jobs move to this login.
             </p>
             <Field name="code" label="Setup code" autoComplete="off" />
-            <Field name="displayName" label="Name" autoComplete="name" />
           </>
         )}
+        {mode === 'signup' && (
+          <p className="text-sm text-slate-400">The owner of Cloud Copy approves each new account before it can be used.</p>
+        )}
+        {isNew && <Field name="displayName" label="Name" autoComplete="name" />}
         <Field name="email" label="Email" type="email" autoComplete="username" />
         <Field
           name="password"
-          label={setup ? 'Password (at least 12 characters)' : 'Password'}
+          label={isNew ? 'Password (at least 12 characters)' : 'Password'}
           type="password"
-          autoComplete={setup ? 'new-password' : 'current-password'}
-          minLength={setup ? 12 : undefined}
+          autoComplete={isNew ? 'new-password' : 'current-password'}
+          minLength={isNew ? 12 : undefined}
         />
         {error && (
           <p role="alert" className="text-sm text-red-400">
@@ -85,15 +130,25 @@ function AuthForm({ setup, onDone }: { setup: boolean; onDone: (user: User) => v
           </p>
         )}
         <button className="w-full py-2 rounded-lg bg-sky-600 hover:bg-sky-500 font-medium disabled:opacity-40" disabled={busy}>
-          {busy ? 'Please wait…' : setup ? 'Create super admin' : 'Sign in'}
+          {busy ? 'Please wait…' : TEXT[mode].button}
         </button>
         <p className="text-sm text-slate-400">
-          Cloud Copy copies files from MEGA to Google Drive.{' '}
-          <a className="underline hover:text-slate-200" href="/privacy.html">
-            Privacy policy
-          </a>
+          {mode === 'login' && (
+            <>
+              New here? <a className="underline hover:text-slate-200" href="/signup">Sign up</a>
+            </>
+          )}
+          {mode === 'signup' && (
+            <>
+              By signing up you accept the <a className="underline hover:text-slate-200" href="/terms.html">terms</a> and{' '}
+              <a className="underline hover:text-slate-200" href="/privacy.html">privacy policy</a>. Already have an account?{' '}
+              <a className="underline hover:text-slate-200" href="/signin">Sign in</a>
+            </>
+          )}
         </p>
       </form>
+      </div>
+      <SiteFooter />
     </div>
   );
 }

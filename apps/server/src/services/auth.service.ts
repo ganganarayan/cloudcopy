@@ -17,6 +17,9 @@ export interface AuthUser {
   role: 'super_admin' | 'user';
 }
 
+/** Sign-ups waiting at once, so a bot cannot fill the table. */
+const MAX_PENDING = 50;
+
 const publicUser = {
   id: users.id,
   email: users.email,
@@ -80,14 +83,57 @@ export class AuthService {
     });
   }
 
-  async verifyLogin(email: string, password: string): Promise<AuthUser | null> {
+  /**
+   * Ask for a login. It works once the super admin approves it. Says nothing about
+   * whether the email was already known. Returns false when too many are waiting.
+   */
+  async signUp(input: { email: string; password: string; displayName: string }): Promise<boolean> {
+    const passwordHash = await hashPassword(input.password);
+    if ((await this.db.$count(users, eq(users.status, 'pending'))) >= MAX_PENDING) return false;
+    await this.db
+      .insert(users)
+      .values({ email: input.email.toLowerCase(), displayName: input.displayName, passwordHash, role: 'user', status: 'pending' })
+      .onConflictDoNothing();
+    return true;
+  }
+
+  async pendingUsers() {
+    return this.db
+      .select({ id: users.id, email: users.email, displayName: users.displayName, createdAt: users.createdAt })
+      .from(users)
+      .where(eq(users.status, 'pending'))
+      .orderBy(users.createdAt);
+  }
+
+  async approve(id: string): Promise<boolean> {
+    const rows = await this.db
+      .update(users)
+      .set({ status: 'active' })
+      .where(and(eq(users.id, id), eq(users.status, 'pending')))
+      .returning({ id: users.id });
+    return rows.length > 0;
+  }
+
+  /** Removes the request, so nothing is kept about someone who was declined. */
+  async decline(id: string): Promise<boolean> {
+    const rows = await this.db
+      .delete(users)
+      .where(and(eq(users.id, id), eq(users.status, 'pending')))
+      .returning({ id: users.id });
+    return rows.length > 0;
+  }
+
+  /** 'pending' is told only to someone who knows the password. */
+  async verifyLogin(email: string, password: string): Promise<AuthUser | 'pending' | null> {
     const [row] = await this.db
       .select({ ...publicUser, passwordHash: users.passwordHash, status: users.status })
       .from(users)
       .where(eq(users.email, email.toLowerCase()))
       .limit(1);
     const ok = await verifyPassword(password, row?.passwordHash ?? (await this.decoyHash));
-    if (!row || !row.passwordHash || !ok || row.status !== 'active') return null;
+    if (!row || !row.passwordHash || !ok) return null;
+    if (row.status === 'pending') return 'pending';
+    if (row.status !== 'active') return null;
     return { id: row.id, email: row.email, displayName: row.displayName, role: row.role };
   }
 

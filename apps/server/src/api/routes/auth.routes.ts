@@ -8,12 +8,12 @@ const MAX_FAILURES = 10;
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 
 const loginBody = z.object({ email: z.string().trim().email(), password: z.string().min(1).max(200) });
-const setupBody = z.object({
-  code: z.string().min(1).max(200),
+const signupBody = z.object({
   displayName: z.string().trim().min(1).max(100),
   email: z.string().trim().email(),
   password: z.string().min(12).max(200),
 });
+const setupBody = signupBody.extend({ code: z.string().min(1).max(200) });
 
 function sessionToken(req: FastifyRequest): string | null {
   for (const part of (req.headers.cookie ?? '').split(';')) {
@@ -79,6 +79,21 @@ export function registerAuth(app: FastifyInstance, ctx: AppContext): void {
     return { user };
   });
 
+  app.post('/auth/signup', open, async (req, reply) => {
+    if (blocked(req.ip)) return tooMany(reply);
+    const body = signupBody.safeParse(req.body);
+    if (!body.success) {
+      return deny(reply, 400, 'BadRequest', 'Enter a name, a valid email and a password of at least 12 characters');
+    }
+    countAttempt(req.ip);
+    if (await ctx.auth.needsSetup()) return deny(reply, 409, 'Conflict', 'Cloud Copy is not set up yet');
+    if (!(await ctx.auth.signUp(body.data))) {
+      return deny(reply, 503, 'Unavailable', 'Sign-ups are full right now. Please try again later.');
+    }
+    ctx.log.info('auth', 'sign-up requested', { ip: req.ip });
+    return { ok: true };
+  });
+
   app.post('/auth/login', open, async (req, reply) => {
     if (blocked(req.ip)) return tooMany(reply);
     const body = loginBody.safeParse(req.body);
@@ -89,6 +104,7 @@ export function registerAuth(app: FastifyInstance, ctx: AppContext): void {
       ctx.log.warn('auth', 'sign-in failed', { ip: req.ip });
       return deny(reply, 401, 'Unauthorized', 'Wrong email or password');
     }
+    if (user === 'pending') return deny(reply, 403, 'Pending', 'Your sign-up is waiting for approval. Please try again later.');
     failures.delete(req.ip);
     setCookie(reply, await ctx.auth.startSession(user.id), SESSION_DAYS * 86_400);
     return { user };
