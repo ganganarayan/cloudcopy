@@ -16,7 +16,7 @@ import {
   type UploadProbe,
   type UploadSession,
 } from '@cloudcopy/provider-sdk';
-import { driveError, parseCommittedOffset } from './http.js';
+import { driveError, driveFetch, parseCommittedOffset } from './http.js';
 import { createOAuthClient, exchangeCode, type GoogleOAuthConfig } from './oauth.js';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3';
@@ -100,7 +100,11 @@ export class GDriveProvider implements CloudProvider {
       if (!token) throw new ProviderError('auth_invalid', 'Drive: no access token from refresh');
       return token;
     } catch (err) {
-      throw new ProviderError('auth_expired', `Drive token refresh failed: ${(err as Error).message}`, {
+      if (err instanceof ProviderError) throw err;
+      // No answer from Google means no connection, not a bad sign-in.
+      const status = (err as { response?: { status?: number } }).response?.status;
+      const code = status === undefined ? 'network' : status >= 500 ? 'server' : 'auth_expired';
+      throw new ProviderError(code, `Drive token refresh failed: ${(err as Error).message}`, {
         cause: err,
       });
     }
@@ -110,7 +114,7 @@ export class GDriveProvider implements CloudProvider {
     const token = await this.token();
     const headers = new Headers(init.headers);
     headers.set('authorization', `Bearer ${token}`);
-    const res = await fetch(path.startsWith('http') ? path : `${DRIVE}${path}`, { ...init, headers });
+    const res = await driveFetch(path.startsWith('http') ? path : `${DRIVE}${path}`, { ...init, headers });
     return res;
   }
 
@@ -176,7 +180,7 @@ export class GDriveProvider implements CloudProvider {
 
   async createUpload(meta: UploadMeta): Promise<UploadSession> {
     const token = await this.token();
-    const res = await fetch(`${UPLOAD}/files?uploadType=resumable&supportsAllDrives=true`, {
+    const res = await driveFetch(`${UPLOAD}/files?uploadType=resumable&supportsAllDrives=true`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
@@ -204,7 +208,7 @@ export class GDriveProvider implements CloudProvider {
     totalSize: number,
   ): Promise<ChunkResult> {
     const end = offset + buf.length - 1;
-    const res = await fetch(session.sessionUri, {
+    const res = await driveFetch(session.sessionUri, {
       method: 'PUT',
       headers: {
         'content-length': String(buf.length),
@@ -213,18 +217,20 @@ export class GDriveProvider implements CloudProvider {
       body: buf,
     });
     if (res.status === 308) {
-      const committed = parseCommittedOffset(res.headers.get('range')) || offset + buf.length;
-      return { done: false, committedOffset: committed };
+      // No Range header means Drive holds nothing yet; it may also hold only part of this chunk.
+      return { done: false, committedOffset: parseCommittedOffset(res.headers.get('range')) };
     }
     if (res.status === 200 || res.status === 201) {
-      const meta = await this.getMetadata(String(((await res.json()) as { id: string }).id));
-      return { done: true, file: meta };
+      // The upload is done: losing the connection now must not send the chunk again.
+      const done = (await res.json()) as { id: string };
+      const file = await this.getMetadata(String(done.id)).catch(() => mapFile(done));
+      return { done: true, file };
     }
     throw await driveError(res, 'uploadChunk');
   }
 
   async probeUpload(session: UploadSession, totalSize: number): Promise<UploadProbe> {
-    const res = await fetch(session.sessionUri, {
+    const res = await driveFetch(session.sessionUri, {
       method: 'PUT',
       headers: { 'content-range': `bytes */${totalSize}` },
     });
@@ -248,7 +254,7 @@ export class GDriveProvider implements CloudProvider {
   }
 
   async abortUpload(session: UploadSession): Promise<void> {
-    await fetch(session.sessionUri, { method: 'DELETE' }).catch(() => {});
+    await driveFetch(session.sessionUri, { method: 'DELETE' }).catch(() => {});
   }
 
   verify(id: string): Promise<CloudObject> {

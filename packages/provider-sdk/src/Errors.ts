@@ -10,6 +10,7 @@ export type ProviderErrorCode =
   | 'not_found'
   | 'conflict'
   | 'session_expired' // upload session gone — open a new one, restart file
+  | 'session_moved' // destination holds another offset than expected, resume from its own
   | 'network' // retryable
   | 'server' // provider 5xx — retryable
   | 'not_supported' // capability not implemented by this provider

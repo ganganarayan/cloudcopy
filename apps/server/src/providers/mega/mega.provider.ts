@@ -1,4 +1,4 @@
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { Storage, type File } from 'megajs';
 import {
   NotSupportedError,
@@ -85,13 +85,67 @@ function mapFile(f: File, path?: string): CloudObject {
   };
 }
 
-function toProviderError(err: unknown, context: string): ProviderError {
+const NETWORK_ERROR =
+  /fetch failed|network|socket|terminated|timed? ?out|aborted|ECONN|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN/i;
+
+export function toProviderError(err: unknown, context: string): ProviderError {
+  if (err instanceof ProviderError) return err;
   const msg = (err as Error)?.message ?? String(err);
+  const code = (err as { code?: unknown; cause?: { code?: unknown } })?.cause?.code ?? (err as { code?: unknown })?.code ?? '';
+  if (NETWORK_ERROR.test(`${msg} ${String(code)}`)) return new ProviderError('network', `MEGA ${context}: ${msg}`, { cause: err });
   if (/ESID|EACCESS|EBLOCKED|login|auth/i.test(msg)) return new ProviderError('auth_invalid', `MEGA ${context}: ${msg}`, { cause: err });
   if (/EOVERQUOTA|bandwidth|quota/i.test(msg)) return new ProviderError('quota_exceeded', `MEGA ${context}: ${msg}`, { cause: err });
-  if (/EAGAIN|ETEMPUNAVAIL|ERATELIMIT/i.test(msg)) return new ProviderError('rate_limited', `MEGA ${context}: ${msg}`, { cause: err });
+  if (/returned a 5\d\d status/i.test(msg)) return new ProviderError('server', `MEGA ${context}: ${msg}`, { cause: err });
+  if (/EAGAIN|ETEMPUNAVAIL|ERATELIMIT|ETOOMANY|rate limit/i.test(msg)) return new ProviderError('rate_limited', `MEGA ${context}: ${msg}`, { cause: err });
   if (/ENOENT|not found/i.test(msg)) return new ProviderError('not_found', `MEGA ${context}: ${msg}`, { cause: err });
   return new ProviderError('unknown', `MEGA ${context}: ${msg}`, { cause: err });
+}
+
+/** Longest silence from MEGA before the download is given up and resumed later. */
+const STALL_MS = 120_000;
+
+/**
+ * Pass a MEGA download on with its errors translated, so the engine can tell a lost
+ * connection from a real failure, and give up on a connection that has gone silent.
+ */
+export function guardStream(open: () => Readable, stallMs = STALL_MS): Readable {
+  async function* read(): AsyncGenerator<Buffer> {
+    let stream: Readable | undefined;
+    let failed: unknown;
+    try {
+      stream = open();
+      // On an HTTP error megajs emits 'error' and then still writes the error page into the
+      // stream as if it were file data, so nothing may be passed on once an error was seen.
+      // The listener also keeps a late error from ending the process.
+      stream.on('error', (err) => {
+        failed ??= err ?? new Error('unknown download error');
+      });
+      const it = stream[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+      for (;;) {
+        let timer: NodeJS.Timeout | undefined;
+        const next = it.next();
+        next.catch(() => {});
+        const stalled = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new ProviderError('network', 'MEGA download: no data received, connection stalled')), stallMs);
+        });
+        const r = await Promise.race([next, stalled]).finally(() => clearTimeout(timer));
+        if (failed) throw failed;
+        if (r.done) return;
+        yield r.value;
+      }
+    } catch (err) {
+      throw toProviderError(err, 'downloadStream');
+    } finally {
+      stream?.destroy();
+    }
+  }
+  return Readable.from(read(), { objectMode: true, highWaterMark: 1 });
+}
+
+/** megajs polls MEGA in the background; without a listener a lost connection there ends the process. */
+function quiet(storage: Storage): Storage {
+  (storage.api as unknown as NodeJS.EventEmitter).on('error', () => {});
+  return storage;
 }
 
 export class MegaProvider implements CloudProvider {
@@ -106,7 +160,7 @@ export class MegaProvider implements CloudProvider {
   /** Rehydrate a provider from a previously sealed session (no password needed). */
   static async fromSession(sessionJson: string): Promise<MegaProvider> {
     const s = JSON.parse(sessionJson) as MegaSession;
-    const storage = Storage.fromJSON({ ...s, options: { keepalive: false } as never });
+    const storage = quiet(Storage.fromJSON({ ...s, options: { keepalive: false } as never }));
     // fromJSON restores the session (sid + key) but does NOT fetch the file tree,
     // so storage.root/children are empty. Load the account tree explicitly.
     await storage.ready.catch(() => undefined);
@@ -129,7 +183,7 @@ export class MegaProvider implements CloudProvider {
   async authenticate(creds: ProviderCredentials): Promise<AuthState> {
     if (creds.kind !== 'password') throw new NotSupportedError('mega.authenticate(non-password)');
     try {
-      const storage = new Storage({ email: creds.email, password: creds.password, autoload: true, autologin: true });
+      const storage = quiet(new Storage({ email: creds.email, password: creds.password, autoload: true, autologin: true }));
       await storage.ready;
       this.storage = storage;
       const full = storage.toJSON();
@@ -194,13 +248,9 @@ export class MegaProvider implements CloudProvider {
   async downloadStream(id: string, range?: ByteRange): Promise<Readable> {
     const node = this.ensure().files[id];
     if (!node) throw new ProviderError('not_found', `MEGA node ${id} not found`);
-    try {
-      // megajs `end` is the inclusive last byte; our ByteRange.end is exclusive.
-      const opts = range ? { start: range.start, end: range.end - 1 } : {};
-      return node.download(opts);
-    } catch (err) {
-      throw toProviderError(err, 'downloadStream');
-    }
+    // megajs `end` is the inclusive last byte; our ByteRange.end is exclusive.
+    const opts = range ? { start: range.start, end: range.end - 1 } : {};
+    return guardStream(() => node.download(opts));
   }
 
   // ── destination ops: MEGA is source-only in the current flow ──

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import pLimit from 'p-limit';
-import { ProviderError, type CloudObject, type CloudProvider } from '@cloudcopy/provider-sdk';
+import { ProviderError, type ChunkResult, type CloudObject, type CloudProvider, type UploadSession } from '@cloudcopy/provider-sdk';
 import type { JobMode, JobState } from '@cloudcopy/shared';
 import type { AppConfig } from '../config.js';
 import type { Db } from '../db/client.js';
@@ -22,6 +22,12 @@ import { DestFolders } from './folders.js';
 const MAX_FILE_ATTEMPTS = 5;
 const POLL_INTERVAL_MS = 2000;
 const INSERT_BATCH = 1000;
+/** Outages do not use up a file's attempts, up to this many waits (about 8 hours at the longest hold). */
+const MAX_OUTAGE_WAITS = 100;
+const HOLD_BASE_MS = 5_000;
+const HOLD_MAX_MS = 5 * 60_000;
+/** Another file moved data this recently: the connection is fine, the trouble is this file's. */
+const HEALTHY_WINDOW_MS = 60_000;
 
 export interface CreateJobInput {
   userId: string;
@@ -70,6 +76,11 @@ export class TransferEngine {
   /** accountId -> last time we notified about its daily cap, to avoid spamming. */
   private capNotified = new Map<string, number>();
   private readonly folders = new DestFolders();
+  // Outage handling: no new file is started before holdUntil; any chunk that gets through clears it.
+  private holdUntil = 0;
+  private holds = 0;
+  private lastChunkAt = 0;
+  private readonly outageWaits = new Map<string, number>();
 
   constructor(
     private readonly config: AppConfig,
@@ -160,7 +171,7 @@ export class TransferEngine {
     await this.setJobState(jobId, 'scanning');
     this.publishJobState(jobId, 'scanning');
 
-    const source = await this.connectAccount(job.sourceAccountId);
+    const source = await withRetry(() => this.connectAccount(job.sourceAccountId));
     const { files: scanned, emptyDirs } = await scanSelection(source, job.sourceSelection as SelectionEntry[], opts.recurse);
 
     await this.setJobState(jobId, 'planning');
@@ -353,7 +364,7 @@ export class TransferEngine {
             WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now() AND uploaded_24h > 0`,
       )
       .catch(() => undefined);
-    while (this.running && this.active.size < this.config.engine.maxFiles) {
+    while (this.running && this.active.size < this.config.engine.maxFiles && Date.now() >= this.holdUntil) {
       const file = await this.claimNextFile();
       if (!file) break;
       const ac = new AbortController();
@@ -412,6 +423,7 @@ export class TransferEngine {
       return;
     }
     const opts = parseTransferOptions(job.options);
+    let progressed = false;
     await this.events.append('FileStarted', { fileId: file.id, path: file.sourcePath }, job.userId);
     try {
       const [source, dest] = await Promise.all([
@@ -430,7 +442,8 @@ export class TransferEngine {
         await this.keepModified(file, dest, doneFile, original?.modified, signal);
         await this.trashReplaced(file, dest, doneFile.id, signal);
         await this.completeFile(file, job.userId, doneFile.id, doneFile.checksum?.value, true);
-        await this.maybeDeleteSource(opts, source, file, job.userId);
+        // Finished in an earlier attempt, so this run has no checksum of its own.
+        await this.maybeDeleteSource(opts, source, file, job.userId, false);
         return;
       }
 
@@ -451,14 +464,12 @@ export class TransferEngine {
           throw new ProviderError('network', 'aborted/paused mid-file');
         }
         md5?.update(chunk);
-        const result = await withRetry(() => dest.uploadChunk(session, chunk, offset, file.sizeBytes), {
-          signal,
-          onRetry: (err, attempt, delay) => {
-            this.metrics.retriesTotal.inc({ provider: dest.id, code: err.code });
-            this.log.warn('retry', 'chunk upload retry', { code: err.code, attempt, delay }, { jobFileId: file.id });
-          },
-        });
+        const result = await this.sendChunk(dest, session, chunk, offset, file, signal);
         offset += chunk.length;
+        progressed = true;
+        this.lastChunkAt = Date.now();
+        this.holdUntil = 0;
+        this.holds = 0;
         this.metrics.transferBytesTotal.inc({ provider: dest.id }, chunk.length);
 
         if (result.done) {
@@ -508,11 +519,22 @@ export class TransferEngine {
       }
 
       const localMd5 = md5?.digest('hex');
-      const verified = localMd5 && destMd5 ? localMd5 === destMd5 : true; // size already enforced by Drive
+      if (localMd5 && !destMd5) {
+        // The reply that carried the checksum was lost: ask for it.
+        const doneId = destFileId;
+        destFile = await withRetry(() => dest.verify(doneId), { signal });
+        destMd5 = destFile.checksum?.value;
+      }
+      const matched = Boolean(localMd5 && destMd5 && localMd5 === destMd5);
+      if (localMd5 && destMd5 && !matched) {
+        await this.discardDamaged(file, dest, destFileId, signal);
+        return;
+      }
+      const verified = true; // checksum matched, or resumed: then only the size is checked (by Drive)
       if (destFile) await this.keepModified(file, dest, destFile, original?.modified, signal);
-      if (verified) await this.trashReplaced(file, dest, destFileId, signal);
+      await this.trashReplaced(file, dest, destFileId, signal);
       await this.completeFile(file, job.userId, destFileId, localMd5 ?? destMd5, verified);
-      await this.maybeDeleteSource(opts, source, file, job.userId);
+      await this.maybeDeleteSource(opts, source, file, job.userId, matched);
     } catch (err) {
       // Aborts (per-file/global pause or shutdown) requeue quietly with the checkpoint
       // intact — they are not failures. Cancellation wins over requeue.
@@ -523,7 +545,7 @@ export class TransferEngine {
         }
         return;
       }
-      await this.handleFileError(file, job.userId, err);
+      await this.handleFileError(file, job.userId, err, progressed);
     }
   }
 
@@ -569,14 +591,19 @@ export class TransferEngine {
     await this.events.append('ProviderQuotaHit', { jobId, accountId, capGb, resumesAt: resetAt?.toISOString() }, userId);
   }
 
-  /** For move jobs: delete the source file once the copy is verified. */
+  /** For move jobs: delete the source file, only when the checksum proved the copy is identical. */
   private async maybeDeleteSource(
     opts: TransferOptions,
     source: CloudProvider,
     file: ClaimedFile,
     userId: string,
+    checksumMatched: boolean,
   ): Promise<void> {
     if (opts.operation !== 'move') return;
+    if (!checksumMatched) {
+      this.log.warn('engine', 'move: source kept, the copy could not be checked by checksum (interrupted upload)', { path: file.sourcePath }, { jobId: file.jobId, jobFileId: file.id });
+      return;
+    }
     try {
       await source.delete(file.sourceNodeId);
       this.log.info('engine', 'move: source deleted after transfer', { path: file.sourcePath }, { jobFileId: file.id });
@@ -634,6 +661,74 @@ export class TransferEngine {
     }
   }
 
+  /**
+   * Send one chunk, retrying. After a lost connection the destination is asked how much
+   * it already holds, and only the rest is sent. The same when it took only part of a chunk.
+   */
+  private async sendChunk(
+    dest: CloudProvider,
+    session: UploadSession,
+    chunk: Buffer,
+    offset: number,
+    file: ClaimedFile,
+    signal: AbortSignal,
+  ): Promise<ChunkResult> {
+    let sent = 0;
+    let unsure = false;
+    const take = (committed: number) => {
+      if (committed < offset || committed > offset + chunk.length) {
+        // Outside this chunk: the stream cannot go back, so reopen the file at the real offset.
+        throw new ProviderError('session_moved', `destination holds ${committed} bytes, expected ${offset}`);
+      }
+      sent = committed - offset;
+    };
+    return withRetry(
+      async () => {
+        for (;;) {
+          if (unsure) {
+            const probe = await dest.probeUpload(session, file.sizeBytes);
+            if (probe.status === 'completed' && probe.file) return { done: true, file: probe.file };
+            if (probe.status === 'expired') throw new ProviderError('session_expired', 'upload session expired');
+            take(probe.committedOffset);
+            unsure = false;
+            if (sent === chunk.length) return { done: false, committedOffset: offset + sent };
+          }
+          const before = sent;
+          unsure = true;
+          const result = await dest.uploadChunk(session, chunk.subarray(sent), offset + sent, file.sizeBytes);
+          if (result.done) return result;
+          take(result.committedOffset);
+          unsure = false;
+          if (sent === chunk.length) return result;
+          if (sent <= before) throw new ProviderError('server', 'destination accepted no data');
+        }
+      },
+      {
+        signal,
+        onRetry: (err, attempt, delay) => {
+          this.metrics.retriesTotal.inc({ provider: dest.id, code: err.code });
+          this.log.warn('retry', 'chunk upload retry', { code: err.code, attempt, delay }, { jobFileId: file.id });
+        },
+      },
+    );
+  }
+
+  /** The copy differs from what was read: throw it away and start over, or fail the file. */
+  private async discardDamaged(file: ClaimedFile, dest: CloudProvider, destFileId: string, signal: AbortSignal): Promise<void> {
+    const message = 'Checksum mismatch: the copy differs from the source';
+    this.log.error('engine', message, { path: file.sourcePath, destFileId }, { jobId: file.jobId, jobFileId: file.id });
+    await this.db.update(uploadSessions).set({ state: 'aborted' }).where(eq(uploadSessions.jobFileId, file.id));
+    await this.db.update(jobFiles).set({ committedOffset: 0 }).where(eq(jobFiles.id, file.id));
+    await withRetry(() => dest.delete(destFileId), { signal }).catch((err: Error) =>
+      this.log.warn('engine', 'damaged copy could not be moved to trash', { destFileId, err: err.message }, { jobFileId: file.id }),
+    );
+    if (file.attempt >= MAX_FILE_ATTEMPTS) throw new ProviderError('unknown', message);
+    await this.db
+      .update(jobFiles)
+      .set({ state: 'pending', claimedBy: null, error: message, updatedAt: new Date() })
+      .where(eq(jobFiles.id, file.id));
+  }
+
   /** Find/probe an existing open session or create a new one. */
   private async ensureSession(
     file: ClaimedFile,
@@ -649,7 +744,11 @@ export class TransferEngine {
 
     if (existing[0]) {
       const session = { sessionUri: existing[0].sessionUri };
-      const probe = await dest.probeUpload(session, file.sizeBytes).catch(() => null);
+      // No connection is not an expired session: keep the checkpoint and try again later.
+      const probe = await withRetry(() => dest.probeUpload(session, file.sizeBytes)).catch((err: unknown) => {
+        if (err instanceof ProviderError && err.retryable) throw err;
+        return null;
+      });
       if (probe?.status === 'open') {
         if (probe.committedOffset !== file.committedOffset) {
           await this.db.update(jobFiles).set({ committedOffset: probe.committedOffset }).where(eq(jobFiles.id, file.id));
@@ -671,11 +770,11 @@ export class TransferEngine {
       const parentId = await this.folders.ensure(dest, destAccountId, rootId, file.destDirs);
       return dest.createUpload({ name, parentId, size: file.sizeBytes, modified: original?.modified });
     };
-    const session = await open().catch((err: unknown) => {
+    const session = await withRetry(open).catch((err: unknown) => {
       // The folder was removed while the job ran: look again and recreate it once.
       if (!isMissing(err)) throw err;
       this.folders.forget();
-      return open().catch((again: unknown) => {
+      return withRetry(open).catch((again: unknown) => {
         // Still missing: the chosen folder itself is gone. Fail the file instead of retrying forever.
         if (!isMissing(again)) throw again;
         throw new ProviderError('not_found', `Destination folder not found: ${again.message}`, { cause: again });
@@ -706,10 +805,12 @@ export class TransferEngine {
   }
 
   private async completeFile(file: ClaimedFile, userId: string, destFileId?: string, md5?: string, verified?: boolean): Promise<void> {
+    this.outageWaits.delete(file.id);
     await this.db
       .update(jobFiles)
       .set({
         state: 'completed',
+        error: null,
         destFileId: destFileId ?? null,
         auxMd5Hex: md5 ?? null,
         verified: verified ?? null,
@@ -729,7 +830,7 @@ export class TransferEngine {
     await this.maybeFinishJob(file.jobId, userId);
   }
 
-  private async handleFileError(file: ClaimedFile, userId: string, err: unknown): Promise<void> {
+  private async handleFileError(file: ClaimedFile, userId: string, err: unknown, progressed: boolean): Promise<void> {
     const pe = err instanceof ProviderError ? err : null;
     const message = (err as Error)?.message ?? String(err);
     if (pe) this.metrics.providerErrorsTotal.inc({ provider: 'engine', code: pe.code });
@@ -741,7 +842,14 @@ export class TransferEngine {
       return;
     }
 
+    // The destination holds less or more than we counted: resume from what it really has.
+    if (pe?.code === 'session_moved') {
+      await this.db.update(jobFiles).set({ state: 'pending', claimedBy: null, error: message, updatedAt: new Date() }).where(eq(jobFiles.id, file.id));
+      return;
+    }
+
     const retryable = pe?.retryable ?? false;
+    if (retryable && (await this.waitOutOutage(file, pe!, progressed))) return;
     if (retryable && file.attempt < MAX_FILE_ATTEMPTS) {
       await this.db.update(jobFiles).set({ state: 'pending', claimedBy: null, error: message, updatedAt: new Date() }).where(eq(jobFiles.id, file.id));
       await this.events.append('RetryScheduled', { fileId: file.id, attempt: file.attempt, code: pe?.code }, userId);
@@ -755,6 +863,31 @@ export class TransferEngine {
     await this.events.append('FileFailed', { fileId: file.id, path: file.sourcePath, error: message }, userId);
     this.log.error('engine', 'file failed', { err: message, code: pe?.code }, { jobFileId: file.id });
     await this.maybeFinishJob(file.jobId, userId);
+  }
+
+  /**
+   * A lost connection or a used-up provider quota says nothing about the file, so it must not
+   * use up the file's attempts: otherwise a short outage would fail every file in the queue.
+   * Requeues the file, and stops starting new ones for a growing while (5 s to 5 min).
+   * Returns false when the trouble looks specific to this file.
+   */
+  private async waitOutOutage(file: ClaimedFile, err: ProviderError, progressed: boolean): Promise<boolean> {
+    const now = Date.now();
+    const othersFine = err.code !== 'quota_exceeded' && now - this.lastChunkAt < HEALTHY_WINDOW_MS;
+    if (othersFine && !progressed) return false;
+    const waits = progressed ? 0 : (this.outageWaits.get(file.id) ?? 0);
+    if (waits >= MAX_OUTAGE_WAITS) return false;
+    this.outageWaits.set(file.id, waits + 1);
+    if (!othersFine && now >= this.holdUntil) {
+      const delay = Math.min(HOLD_MAX_MS, HOLD_BASE_MS * 2 ** Math.min(this.holds++, 10));
+      this.holdUntil = now + delay;
+      this.log.warn('engine', 'no connection or quota used up, waiting before the next try', { code: err.code, delayMs: delay, err: err.message }, { jobId: file.jobId });
+    }
+    await this.db
+      .update(jobFiles)
+      .set({ state: 'pending', claimedBy: null, error: err.message, attempt: Math.max(0, file.attempt - 1), updatedAt: new Date() })
+      .where(eq(jobFiles.id, file.id));
+    return true;
   }
 
   private async maybeFinishJob(jobId: string, userId: string): Promise<void> {

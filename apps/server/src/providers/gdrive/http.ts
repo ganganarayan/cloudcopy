@@ -11,6 +11,17 @@ export function classifyHttpStatus(status: number, retryAfterMs?: number): Provi
   return 'unknown';
 }
 
+/** fetch that reports a lost or refused connection as a retryable ProviderError. */
+export async function driveFetch(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+    const detail = cause?.code ?? cause?.message ?? '';
+    throw new ProviderError('network', `Drive connection failed: ${(err as Error).message} ${detail}`.trim(), { cause: err });
+  }
+}
+
 export async function driveError(res: Response, context: string): Promise<ProviderError> {
   let body = '';
   try {

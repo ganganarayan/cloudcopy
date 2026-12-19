@@ -161,6 +161,18 @@ export class FakeDestProvider implements CloudProvider {
   uploads = new Map<string, FakeUpload>();
   readonly dateFixes: string[] = [];
   private seq = 0;
+  offline = 0; // this many calls fail as if the connection was down
+  lostReplies = 0; // the chunk IS stored, but the reply is lost
+  partialChunks = 0; // only half of the chunk is stored
+  corrupt = 0; // the finished file has another checksum than what was sent
+  calls: string[] = [];
+  private online(call: string): void {
+    this.calls.push(call);
+    if (this.offline > 0) {
+      this.offline--;
+      throw new ProviderError('network', 'connection down', { retryAfterMs: 1 });
+    }
+  }
   failAtOffset: number | null = null; // throws once when a chunk lands at this offset
 
   authenticate(): Promise<AuthState> {
@@ -203,7 +215,8 @@ export class FakeDestProvider implements CloudProvider {
   downloadStream(): Promise<Readable> {
     throw new NotSupportedError('fakeDest.downloadStream');
   }
-  createUpload(meta: UploadMeta): Promise<UploadSession> {
+  async createUpload(meta: UploadMeta): Promise<UploadSession> {
+    this.online('createUpload');
     if (this.rootGone || (meta.parentId.startsWith('folder-') && !this.folders.has(meta.parentId))) {
       return Promise.reject(new ProviderError('session_expired', 'parent gone')); // what the Drive adapter gives for a 404
     }
@@ -213,7 +226,8 @@ export class FakeDestProvider implements CloudProvider {
       modified: meta.modified ?? new Date() });
     return Promise.resolve({ sessionUri: uri });
   }
-  uploadChunk(session: UploadSession, buf: Buffer, offset: number, totalSize: number): Promise<ChunkResult> {
+  async uploadChunk(session: UploadSession, buf: Buffer, offset: number, totalSize: number): Promise<ChunkResult> {
+    this.online('uploadChunk');
     const u = this.uploads.get(session.sessionUri);
     if (!u) return Promise.reject(new ProviderError('session_expired', 'no session'));
     if (offset !== u.received.length) {
@@ -223,14 +237,31 @@ export class FakeDestProvider implements CloudProvider {
       this.failAtOffset = null; // fail once, then succeed on retry
       return Promise.reject(new ProviderError('rate_limited', 'injected 429', { retryAfterMs: 1 }));
     }
+    if (this.partialChunks > 0) {
+      this.partialChunks--;
+      u.received = Buffer.concat([u.received, buf.subarray(0, buf.length >> 1)]);
+      return { done: false, committedOffset: u.received.length };
+    }
     u.received = Buffer.concat([u.received, buf]);
     if (u.received.length >= totalSize) {
       u.done = true;
+      if (this.corrupt > 0) {
+        this.corrupt--;
+        u.received = Buffer.from(u.received);
+        u.received[0]! ^= 0xff;
+      }
+    }
+    if (this.lostReplies > 0) {
+      this.lostReplies--;
+      throw new ProviderError('network', 'reply lost', { retryAfterMs: 1 });
+    }
+    if (u.done) {
       return Promise.resolve({ done: true, file: this.toObject(u) });
     }
     return Promise.resolve({ done: false, committedOffset: u.received.length });
   }
-  probeUpload(session: UploadSession, _total: number): Promise<UploadProbe> {
+  async probeUpload(session: UploadSession, _total: number): Promise<UploadProbe> {
+    this.online('probeUpload');
     const u = this.uploads.get(session.sessionUri);
     if (!u) return Promise.resolve({ status: 'expired', committedOffset: 0 });
     if (u.done) return Promise.resolve({ status: 'completed', committedOffset: u.size, file: this.toObject(u) });

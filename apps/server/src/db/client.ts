@@ -11,6 +11,8 @@ export interface DbHandle {
 
 export function createDb(connectionString: string): DbHandle {
   const pool = new pg.Pool({ connectionString, max: 10 });
+  // A dropped idle connection is replaced on the next query; unhandled it would end the process.
+  pool.on('error', (err) => console.warn('database connection lost, reconnecting:', err.message));
   const db = drizzle(pool, { schema });
   return { db, pool };
 }

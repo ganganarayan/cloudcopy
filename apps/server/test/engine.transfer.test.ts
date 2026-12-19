@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import EmbeddedPostgres from 'embedded-postgres';
 import { eq } from 'drizzle-orm';
-import type { CloudProvider } from '@cloudcopy/provider-sdk';
+import { ProviderError, type CloudProvider } from '@cloudcopy/provider-sdk';
 import { loadConfig } from '../src/config.js';
 import { createDb, type DbHandle } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
@@ -456,5 +456,115 @@ describe('folder tree and large jobs', () => {
     expect([job!.state, job!.totalFiles]).toEqual(['running', 20_000]);
     expect(await handle.db.$count(jobFiles, eq(jobFiles.jobId, jobId))).toBe(20_000);
     await handle.db.delete(jobs).where(eq(jobs.id, jobId));
+  });
+});
+
+describe('lost connections and damaged copies', () => {
+  const SIZE = 1_000_000;
+  async function run(source: FakeSourceProvider, dest: FakeDestProvider, ids: string[], options: Record<string, unknown> = {}) {
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      const jobId = await engine.createJob({
+        userId,
+        name: 'net',
+        sourceAccountId,
+        destAccountId,
+        sourceSelection: ids.map((id) => ({ nodeId: id, path: `${id}.bin`, isFolder: false })),
+        destFolderId: 'D',
+        options,
+      });
+      await poll(() => jobState(jobId), (s) => s === 'completed' || s === 'failed', 60_000);
+      const files = await handle.db.select().from(jobFiles).where(eq(jobFiles.jobId, jobId));
+      return { state: await jobState(jobId), files };
+    } finally {
+      await engine.stop();
+    }
+  }
+  const content = (d: FakeDestProvider) => [...d.uploads.values()].filter((u) => u.done).map((u) => u.received);
+
+  it('continues correctly after lost replies and partly stored chunks', async () => {
+    const source = new FakeSourceProvider();
+    source.addFile('n1', SIZE, 3);
+    const dest = new FakeDestProvider();
+    dest.lostReplies = 2;
+    dest.partialChunks = 1;
+    const r = await run(source, dest, ['n1'], { operation: 'move' });
+    expect(r.state).toBe('completed');
+    expect(content(dest)).toHaveLength(1);
+    expect(content(dest)[0]!.equals(genBytes(SIZE, 3))).toBe(true);
+    expect(source.deleted).toEqual(['n1']); // checksum known and equal
+  });
+
+  it('asks for the checksum when the very last reply is lost', async () => {
+    const source = new FakeSourceProvider();
+    source.addFile('n2', 1000, 4);
+    const dest = new FakeDestProvider();
+    dest.lostReplies = 1;
+    const r = await run(source, dest, ['n2'], { operation: 'move' });
+    expect(r.state).toBe('completed');
+    expect(content(dest)).toHaveLength(1);
+    expect(source.deleted).toEqual(['n2']);
+  });
+
+  it('an outage longer than all retries fails no file and uses up no attempts', async () => {
+    const source = new FakeSourceProvider();
+    const ids = Array.from({ length: 12 }, (_, i) => `o${i}`);
+    ids.forEach((id, i) => source.addFile(id, 1000, i));
+    const dest = new FakeDestProvider();
+    dest.offline = 40; // 4 files at a time, 6 tries each: more than one round for every file
+    const r = await run(source, dest, ids);
+    expect(r.state).toBe('completed');
+    expect(r.files.every((f) => f.state === 'completed' && f.attempt === 1 && f.error === null)).toBe(true);
+    expect(content(dest)).toHaveLength(12);
+  });
+
+  it('keeps the checkpoint when the connection is down while resuming', async () => {
+    const source = new FakeSourceProvider();
+    source.addFile('n3', SIZE, 5);
+    const down = source.downloadStream.bind(source);
+    const starts: number[] = [];
+    const dest = new FakeDestProvider();
+    source.downloadStream = async (id, range) => {
+      starts.push(range?.start ?? 0);
+      const s = await down(id, range);
+      if (starts.length > 1) return s;
+      const { Readable } = await import('node:stream');
+      return Readable.from(
+        (async function* () {
+          let n = 0;
+          for await (const c of s) {
+            yield c;
+            if ((n += (c as Buffer).length) > 600_000) {
+              dest.offline = 8;
+              throw new ProviderError('network', 'MEGA connection lost');
+            }
+          }
+        })(),
+      );
+    };
+    const r = await run(source, dest, ['n3'], { operation: 'move' });
+    expect(r.state).toBe('completed');
+    expect(starts).toEqual([0, 524_288]);
+    expect(content(dest)[0]!.equals(genBytes(SIZE, 5))).toBe(true);
+    expect(source.deleted).toEqual([]); // resumed, so no checksum of the whole file: source kept
+  });
+
+  it('replaces a damaged copy, and never deletes the source for one', async () => {
+    const source = new FakeSourceProvider();
+    source.addFile('c1', 1000, 6);
+    const once = new FakeDestProvider();
+    once.corrupt = 1;
+    expect((await run(source, once, ['c1'])).state).toBe('completed');
+    expect(once.trashed).toEqual(['drive-1']);
+    expect(content(once)[0]!.equals(genBytes(1000, 6))).toBe(true);
+
+    const always = new FakeDestProvider();
+    always.corrupt = 99;
+    const r = await run(source, always, ['c1'], { operation: 'move' });
+    expect(r.state).toBe('failed');
+    expect(r.files[0]!.error).toContain('Checksum mismatch');
+    expect(content(always)).toHaveLength(0);
+    expect(source.deleted).toEqual([]);
   });
 });
