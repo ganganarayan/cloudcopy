@@ -9,15 +9,15 @@ const PRESETS: Record<string, string[]> = {
   Archives: ['zip', 'rar', '7z', 'tar', 'gz'],
 };
 
-const CONFLICTS: { id: ConflictPolicy; label: string; text: string }[] = [
-  { id: 'skip', label: 'Skip', text: 'Keep the file in Drive. Do not copy this one.' },
+const conflicts = (from: string, to: string): { id: ConflictPolicy; label: string; text: string }[] => [
+  { id: 'skip', label: 'Skip', text: `Keep the file in ${to}. Do not copy this one.` },
   { id: 'skip_if_same_size', label: 'Skip if the size matches', text: 'Copy it only when the sizes differ. Both are then kept.' },
   {
     id: 'replace_older',
     label: 'Update older files',
-    text: 'Compare size and date. Skip what is up to date, replace it if the MEGA file is newer, otherwise keep both.',
+    text: `Compare size and date. Skip what is up to date, replace it if the file in ${from} is newer, otherwise keep both.`,
   },
-  { id: 'overwrite', label: 'Replace', text: 'Always copy. The old file goes to the Drive bin.' },
+  { id: 'overwrite', label: 'Replace', text: `Always copy. The old file goes to the bin of ${to}.` },
   { id: 'rename', label: 'Keep both', text: 'Copy with a new name, like file (1).pdf.' },
   { id: 'ask', label: 'Ask me', text: 'Copy everything else, and let me choose for each file that exists.' },
 ];
@@ -29,11 +29,16 @@ export function TransferOptionsPanel({
   value,
   onChange,
   canMove = true,
+  from = 'the source',
+  to = 'the destination',
 }: {
   value: TransferOptions;
   onChange: (o: TransferOptions) => void;
   /** Off for saved defaults: moving deletes originals, so it is chosen each time. */
   canMove?: boolean;
+  /** Names of the two clouds. */
+  from?: string;
+  to?: string;
 }) {
   const [open, setOpen] = useState(false);
   const group = useId();
@@ -60,9 +65,9 @@ export function TransferOptionsPanel({
   return (
     <div className="space-y-4 text-sm">
       <fieldset>
-        <legend className="font-medium mb-2">If a file already exists in Drive</legend>
+        <legend className="font-medium mb-2">If a file already exists in {to}</legend>
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          {CONFLICTS.map((c) => (
+          {conflicts(from, to).map((c) => (
             <label
               key={c.id}
               className={`flex gap-2.5 rounded-lg border p-3 cursor-pointer ${
@@ -87,7 +92,7 @@ export function TransferOptionsPanel({
 
       {canMove && (
         <fieldset>
-          <legend className="font-medium mb-2">Originals in MEGA</legend>
+          <legend className="font-medium mb-2">Originals in {from}</legend>
           <div className="flex flex-wrap gap-2">
             {(['copy', 'move'] as const).map((op) => (
               <button
@@ -105,7 +110,7 @@ export function TransferOptionsPanel({
           </div>
           {value.operation === 'move' && (
             <p className="mt-2 text-red-300 bg-red-950/40 border border-red-900 rounded px-3 py-2">
-              Each original is deleted from MEGA once its copy has been checked. This cannot be undone.
+              Each original is deleted from {from} once its copy has been checked. This cannot be undone.
             </p>
           )}
         </fieldset>

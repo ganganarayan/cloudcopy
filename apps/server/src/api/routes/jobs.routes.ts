@@ -49,11 +49,13 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
   });
 
   app.get('/jobs', async (req) => {
+    const { offset } = z.object({ offset: z.coerce.number().int().min(0).default(0) }).parse(req.query);
     const rows = await ctx.db
       .select()
       .from(jobs)
       .where(eq(jobs.userId, req.user.id))
       .orderBy(desc(jobs.createdAt))
+      .offset(offset)
       .limit(100);
     const waiting = await ctx.db
       .select({ jobId: jobFiles.jobId, n: sql<number>`count(*)::int` })
@@ -61,7 +63,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       .where(and(inArray(jobFiles.jobId, rows.map((j) => j.id)), eq(jobFiles.conflict, true), eq(jobFiles.state, 'pending')))
       .groupBy(jobFiles.jobId);
     const conflicts = new Map(waiting.map((w) => [w.jobId, w.n]));
-    return { jobs: rows.map((j) => ({ ...jobSummary(j), conflicts: conflicts.get(j.id) ?? 0 })) };
+    return { jobs: rows.map((j) => ({ ...jobSummary(j), ...ctx.engine.live(j.id), conflicts: conflicts.get(j.id) ?? 0 })) };
   });
 
   app.get('/jobs/:id', async (req, reply) => {
@@ -92,6 +94,8 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
         attempt: f.attempt,
         verified: f.verified,
         error: f.error,
+        startedAt: f.startedAt,
+        finishedAt: f.finishedAt,
       })),
     };
   });
@@ -137,6 +141,8 @@ function jobSummary(j: typeof jobs.$inferSelect) {
   return {
     id: j.id,
     name: j.name,
+    sourceAccountId: j.sourceAccountId,
+    destAccountId: j.destAccountId,
     state: j.state,
     mode: j.mode,
     totalFiles: j.totalFiles,

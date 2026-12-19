@@ -1,5 +1,6 @@
-import { Readable } from 'node:stream';
-import { Storage, type File } from 'megajs';
+import { randomUUID } from 'node:crypto';
+import { Readable, type Writable } from 'node:stream';
+import { Storage, type File, type MutableFile } from 'megajs';
 import {
   NotSupportedError,
   ProviderError,
@@ -16,6 +17,8 @@ import {
   type UploadProbe,
   type UploadSession,
 } from '@cloudcopy/provider-sdk';
+import { guardDownload } from '../stream.js';
+import { Fingerprint } from './fingerprint.js';
 
 export const MEGA_CAPABILITIES: ProviderCapabilities = {
   version: 1,
@@ -81,6 +84,7 @@ function mapFile(f: File, path?: string): CloudObject {
     isFolder: f.directory,
     size: f.size ?? 0,
     modified: originalModified(f),
+    parentId: f.parent?.nodeId,
     raw: { nodeId: f.nodeId, label: f.label },
   };
 }
@@ -101,45 +105,9 @@ export function toProviderError(err: unknown, context: string): ProviderError {
   return new ProviderError('unknown', `MEGA ${context}: ${msg}`, { cause: err });
 }
 
-/** Longest silence from MEGA before the download is given up and resumed later. */
-const STALL_MS = 120_000;
-
-/**
- * Pass a MEGA download on with its errors translated, so the engine can tell a lost
- * connection from a real failure, and give up on a connection that has gone silent.
- */
-export function guardStream(open: () => Readable, stallMs = STALL_MS): Readable {
-  async function* read(): AsyncGenerator<Buffer> {
-    let stream: Readable | undefined;
-    let failed: unknown;
-    try {
-      stream = open();
-      // On an HTTP error megajs emits 'error' and then still writes the error page into the
-      // stream as if it were file data, so nothing may be passed on once an error was seen.
-      // The listener also keeps a late error from ending the process.
-      stream.on('error', (err) => {
-        failed ??= err ?? new Error('unknown download error');
-      });
-      const it = stream[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
-      for (;;) {
-        let timer: NodeJS.Timeout | undefined;
-        const next = it.next();
-        next.catch(() => {});
-        const stalled = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new ProviderError('network', 'MEGA download: no data received, connection stalled')), stallMs);
-        });
-        const r = await Promise.race([next, stalled]).finally(() => clearTimeout(timer));
-        if (failed) throw failed;
-        if (r.done) return;
-        yield r.value;
-      }
-    } catch (err) {
-      throw toProviderError(err, 'downloadStream');
-    } finally {
-      stream?.destroy();
-    }
-  }
-  return Readable.from(read(), { objectMode: true, highWaterMark: 1 });
+/** See guardDownload: the same, with MEGA's errors translated. */
+export function guardStream(open: () => Readable, stallMs?: number): Readable {
+  return guardDownload(open, (err) => toProviderError(err, 'downloadStream'), stallMs);
 }
 
 /** megajs polls MEGA in the background; without a listener a lost connection there ends the process. */
@@ -147,6 +115,25 @@ function quiet(storage: Storage): Storage {
   (storage.api as unknown as NodeJS.EventEmitter).on('error', () => {});
   return storage;
 }
+
+/** An upload in progress. MEGA cannot continue one after a restart, so it lives in memory only. */
+interface MegaUpload {
+  stream: Writable;
+  /** Read by megajs when the upload ends, so the fingerprint can be filled in on the way. */
+  attributes: { c?: string };
+  fingerprint: Fingerprint;
+  modified?: Date;
+  size: number;
+  written: number;
+  finished: Promise<CloudObject>;
+  file?: CloudObject;
+  failed?: ProviderError;
+  touchedAt: number;
+}
+
+const UPLOAD_IDLE_MS = 24 * 60 * 60 * 1000;
+/** Shared by all connections: the registry opens a new one every half hour. */
+const uploads = new Map<string, MegaUpload>();
 
 export class MegaProvider implements CloudProvider {
   readonly id = 'mega';
@@ -204,10 +191,14 @@ export class MegaProvider implements CloudProvider {
     return state;
   }
 
-  private folder(parentId: string | null): File {
+  /** 'root' is the Cloud Drive. */
+  private node(id: string): MutableFile | undefined {
     const storage = this.ensure();
-    if (!parentId) return storage.root;
-    const node = storage.files[parentId];
+    return id === 'root' ? storage.root : storage.files[id];
+  }
+
+  private folder(parentId: string | null): MutableFile {
+    const node = this.node(parentId ?? 'root');
     if (!node) throw new ProviderError('not_found', `MEGA folder ${parentId} not found`);
     return node;
   }
@@ -231,9 +222,23 @@ export class MegaProvider implements CloudProvider {
   }
 
   async getMetadata(id: string): Promise<CloudObject> {
-    const node = this.ensure().files[id];
+    const node = this.node(id);
     if (!node) throw new ProviderError('not_found', `MEGA node ${id} not found`);
     return mapFile(node);
+  }
+
+  withSubfolders(ids: string[]): Promise<Set<string>> {
+    return Promise.resolve(new Set(ids.filter((id) => this.node(id)?.children?.some((c) => c.directory))));
+  }
+
+  folderSize(id: string): number {
+    let bytes = 0;
+    const todo: File[] = [this.folder(id)];
+    for (let f = todo.pop(); f; f = todo.pop()) {
+      if (f.directory) todo.push(...(f.children ?? []));
+      else bytes += f.size ?? 0;
+    }
+    return bytes;
   }
 
   async searchFolders(query: string): Promise<CloudObject[]> {
@@ -248,27 +253,102 @@ export class MegaProvider implements CloudProvider {
   async downloadStream(id: string, range?: ByteRange): Promise<Readable> {
     const node = this.ensure().files[id];
     if (!node) throw new ProviderError('not_found', `MEGA node ${id} not found`);
+    if (range && range.end <= range.start) return Readable.from([]);
     // megajs `end` is the inclusive last byte; our ByteRange.end is exclusive.
     const opts = range ? { start: range.start, end: range.end - 1 } : {};
     return guardStream(() => node.download(opts));
   }
 
-  // ── destination ops: MEGA is source-only in the current flow ──
-  createUpload(_meta: UploadMeta): Promise<UploadSession> {
-    throw new NotSupportedError('mega.createUpload');
+  // ── destination ops ──
+  createUpload(meta: UploadMeta): Promise<UploadSession> {
+    for (const [id, u] of uploads) {
+      if (Date.now() - u.touchedAt < UPLOAD_IDLE_MS) continue;
+      u.stream.destroy();
+      uploads.delete(id);
+    }
+    const parent = this.folder(meta.parentId);
+    const attributes: MegaUpload['attributes'] = {};
+    const stream = parent.upload({
+      name: meta.name,
+      size: meta.size,
+      attributes,
+      // Half a minute of retries per piece; after that the engine decides.
+      handleRetries: (tries: number, error: Error | null, cb: (e: Error | null) => void) =>
+        tries > 5 ? cb(error) : void setTimeout(() => cb(null), 1000 * 2 ** (tries - 1)),
+    } as Parameters<MutableFile['upload']>[0]);
+    const upload: MegaUpload = {
+      stream,
+      attributes,
+      fingerprint: new Fingerprint(meta.size),
+      modified: meta.modified,
+      size: meta.size,
+      written: 0,
+      touchedAt: Date.now(),
+      finished: new Promise<CloudObject>((resolve, reject) => {
+        stream.on('error', (err: unknown) => {
+          upload.failed ??= toProviderError(err, 'upload');
+          reject(upload.failed);
+        });
+        stream.on('complete', (file: MutableFile) => {
+          upload.file = mapFile(file);
+          resolve(upload.file);
+        });
+      }),
+    };
+    upload.finished.catch(() => {}); // reported by the next call
+    if (meta.size === 0) this.date(upload);
+    const sessionUri = `mega-upload:${randomUUID()}`;
+    uploads.set(sessionUri, upload);
+    return Promise.resolve({ sessionUri });
   }
-  uploadChunk(): Promise<ChunkResult> {
-    throw new NotSupportedError('mega.uploadChunk');
+
+  private date(u: MegaUpload): void {
+    if (u.modified) u.attributes.c = u.fingerprint.serialize(u.modified);
   }
-  probeUpload(): Promise<UploadProbe> {
-    throw new NotSupportedError('mega.probeUpload');
+
+  async uploadChunk(session: UploadSession, buf: Buffer, offset: number): Promise<ChunkResult> {
+    const u = uploads.get(session.sessionUri);
+    if (!u) throw new ProviderError('session_expired', 'MEGA upload is no longer open');
+    if (u.failed) throw u.failed;
+    if (offset !== u.written) return { done: false, committedOffset: u.written };
+    u.touchedAt = Date.now();
+    u.fingerprint.add(buf, offset);
+    u.written += buf.length;
+    const last = u.written >= u.size;
+    if (last) this.date(u);
+    // A copy, because megajs encrypts the given buffer in place.
+    // Waits while MEGA is busy with earlier data, so memory use stays small.
+    await Promise.race([new Promise<void>((resolve) => u.stream.write(Buffer.from(buf), () => resolve())), u.finished]);
+    if (!last) return { done: false, committedOffset: u.written };
+    u.stream.end();
+    return { done: true, file: await u.finished };
   }
-  completeUpload(): Promise<CloudObject> {
-    throw new NotSupportedError('mega.completeUpload');
+
+  async probeUpload(session: UploadSession): Promise<UploadProbe> {
+    const u = uploads.get(session.sessionUri);
+    if (!u) return { status: 'expired', committedOffset: 0 };
+    if (u.failed) {
+      uploads.delete(session.sessionUri);
+      if (['network', 'server', 'rate_limited'].includes(u.failed.code)) return { status: 'expired', committedOffset: 0 };
+      // Such as a full account: starting over would not help, so say what is wrong.
+      throw new ProviderError('unknown', u.failed.message, { cause: u.failed });
+    }
+    if (u.written >= u.size) return { status: 'completed', committedOffset: u.size, file: await u.finished };
+    return { status: 'open', committedOffset: u.written };
   }
-  abortUpload(): Promise<void> {
+
+  completeUpload(session: UploadSession): Promise<CloudObject> {
+    const u = uploads.get(session.sessionUri);
+    if (!u) throw new ProviderError('session_expired', 'MEGA upload is no longer open');
+    return u.finished;
+  }
+
+  abortUpload(session: UploadSession): Promise<void> {
+    uploads.get(session.sessionUri)?.stream.destroy();
+    uploads.delete(session.sessionUri);
     return Promise.resolve();
   }
+
   verify(id: string): Promise<CloudObject> {
     return this.getMetadata(id);
   }
@@ -299,12 +379,24 @@ export class MegaProvider implements CloudProvider {
   async delete(id: string): Promise<void> {
     const node = this.ensure().files[id];
     if (!node) return;
-    await (node as { delete(permanent?: boolean): Promise<void> }).delete(false);
+    try {
+      await (node as { delete(permanent?: boolean): Promise<void> }).delete(false);
+    } catch (err) {
+      throw toProviderError(err, 'delete');
+    }
+    // megajs does not update its own tree here, and would go on listing the file.
+    const siblings = node.parent?.children;
+    const at = siblings?.indexOf(node) ?? -1;
+    if (at >= 0) siblings!.splice(at, 1);
+    node.parent = this.ensure().trash;
   }
   async createFolder(parentId: string | null, name: string): Promise<CloudObject> {
-    const parent = this.folder(parentId) as unknown as { mkdir(o: { name: string }): Promise<File> };
-    const created = await parent.mkdir({ name });
-    return mapFile(created);
+    const parent = this.folder(parentId);
+    try {
+      return mapFile(await parent.mkdir({ name }));
+    } catch (err) {
+      throw toProviderError(err, 'createFolder');
+    }
   }
 
   async health(): Promise<HealthReport> {

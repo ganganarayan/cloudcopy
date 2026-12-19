@@ -1,4 +1,5 @@
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
+import type { ReadableStream } from 'node:stream/web';
 import { OAuth2Client } from 'google-auth-library';
 import {
   NotSupportedError,
@@ -16,6 +17,7 @@ import {
   type UploadProbe,
   type UploadSession,
 } from '@cloudcopy/provider-sdk';
+import { guardDownload } from '../stream.js';
 import { driveError, driveFetch, parseCommittedOffset } from './http.js';
 import { createOAuthClient, exchangeCode, type GoogleOAuthConfig } from './oauth.js';
 
@@ -60,6 +62,12 @@ function mapFile(f: Record<string, unknown>): CloudObject {
     modified: f.modifiedTime ? new Date(String(f.modifiedTime)) : undefined,
     created: f.createdTime ? new Date(String(f.createdTime)) : undefined,
     mime: f.mimeType ? String(f.mimeType) : undefined,
+    parentId: (f.parents as string[] | undefined)?.[0],
+    // Docs, Sheets, shortcuts and the like exist only inside Google: there is no file to download.
+    unavailable:
+      !isFolder && String(f.mimeType ?? '').startsWith('application/vnd.google-apps.')
+        ? 'Google Docs, Sheets, Slides and shortcuts cannot be copied as files'
+        : undefined,
     raw: f,
   };
 }
@@ -155,6 +163,34 @@ export class GDriveProvider implements CloudProvider {
     return mapFile((await res.json()) as Record<string, unknown>);
   }
 
+  async withSubfolders(ids: string[]): Promise<Set<string>> {
+    const found = new Set<string>();
+    const groups: string[][] = [];
+    for (let i = 0; i < ids.length; i += 40) groups.push(ids.slice(i, i + 40));
+    await Promise.all(
+      groups.map(async (group) => {
+        const q = `mimeType = '${FOLDER_MIME}' and trashed = false and (${group.map((id) => `'${id}' in parents`).join(' or ')})`;
+        let pageToken: string | undefined;
+        do {
+          const params = new URLSearchParams({
+            q,
+            fields: 'nextPageToken,files(parents)',
+            pageSize: '1000',
+            supportsAllDrives: 'true',
+            includeItemsFromAllDrives: 'true',
+          });
+          if (pageToken) params.set('pageToken', pageToken);
+          const res = await this.api(`/files?${params}`);
+          if (!res.ok) throw await driveError(res, 'subfolders');
+          const data = (await res.json()) as { files?: { parents?: string[] }[]; nextPageToken?: string };
+          for (const f of data.files ?? []) for (const p of f.parents ?? []) found.add(p);
+          pageToken = data.nextPageToken;
+        } while (pageToken && group.some((id) => !found.has(id)));
+      }),
+    );
+    return found;
+  }
+
   /** Search folders across the whole account (My Drive AND Computers) by name. */
   async searchFolders(query: string): Promise<CloudObject[]> {
     const safe = query.replace(/['\\]/g, '\\$&');
@@ -173,9 +209,28 @@ export class GDriveProvider implements CloudProvider {
     return (data.files ?? []).map(mapFile);
   }
 
-  downloadStream(_id: string, _range?: ByteRange): Promise<Readable> {
-    // Drive is the destination in the MEGA→Drive flow; downloads not needed yet.
-    throw new NotSupportedError('gdrive.downloadStream');
+  async downloadStream(id: string, range?: ByteRange): Promise<Readable> {
+    if (range && range.end <= range.start) return Readable.from([]);
+    // identity: a compressed answer would not match the size and offsets.
+    const headers: Record<string, string> = { 'accept-encoding': 'identity' };
+    if (range) headers.range = `bytes=${range.start}-${range.end - 1}`;
+    const res = await this.api(`/files/${id}?alt=media&supportsAllDrives=true`, { headers });
+    if (!res.ok) {
+      const err = await driveError(res, 'download');
+      // 'session_expired' is about uploads: here a 404 means the file itself is gone.
+      throw err.code === 'session_expired' ? new ProviderError('not_found', err.message, { cause: err }) : err;
+    }
+    if (!res.body || (range && range.start > 0 && res.status !== 206)) {
+      throw new ProviderError('server', 'Drive download: the requested part was not returned');
+    }
+    const body = res.body as unknown as ReadableStream;
+    return guardDownload(
+      () => Readable.fromWeb(body),
+      (err) =>
+        err instanceof ProviderError
+          ? err
+          : new ProviderError('network', `Drive download interrupted: ${(err as Error)?.message ?? String(err)}`, { cause: err }),
+    );
   }
 
   async createUpload(meta: UploadMeta): Promise<UploadSession> {

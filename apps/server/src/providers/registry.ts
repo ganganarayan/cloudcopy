@@ -34,7 +34,8 @@ export function googleOAuthConfig(config: AppConfig): GoogleOAuthConfig {
  * account id — MEGA re-hydration in particular is expensive and worth reusing.
  */
 export class ProviderRegistry implements IProviderRegistry {
-  private cache = new Map<string, { provider: CloudProvider; at: number }>();
+  /** The promise is kept, so files starting together share one connection and one MEGA folder tree. */
+  private cache = new Map<string, { provider: Promise<CloudProvider>; at: number }>();
   private readonly key: Buffer;
 
   constructor(private readonly config: AppConfig) {
@@ -45,23 +46,28 @@ export class ProviderRegistry implements IProviderRegistry {
     return openJson<AuthState>(account.authBlob, this.key);
   }
 
-  async connect(account: AccountRow): Promise<CloudProvider> {
+  connect(account: AccountRow): Promise<CloudProvider> {
     const cached = this.cache.get(account.id);
     if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.provider;
+    const entry = { provider: this.open(account), at: Date.now() };
+    this.cache.set(account.id, entry);
+    entry.provider.catch(() => {
+      if (this.cache.get(account.id) === entry) this.cache.delete(account.id);
+    });
+    return entry.provider;
+  }
+
+  private async open(account: AccountRow): Promise<CloudProvider> {
     const state = this.unseal(account);
-    let provider: CloudProvider;
     if (account.providerId === 'gdrive') {
-      provider = new GDriveProvider(
+      return new GDriveProvider(
         googleOAuthConfig(this.config),
         JSON.parse(state.session) as { refreshToken: string; sub: string; email: string },
       );
     } else if (account.providerId === 'mega') {
-      provider = await MegaProvider.fromSession(state.session);
-    } else {
-      throw new Error(`Unknown provider ${account.providerId}`);
+      return MegaProvider.fromSession(state.session);
     }
-    this.cache.set(account.id, { provider, at: Date.now() });
-    return provider;
+    throw new Error(`Unknown provider ${account.providerId}`);
   }
 
   invalidate(accountId: string): void {

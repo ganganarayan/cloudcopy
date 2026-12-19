@@ -44,6 +44,8 @@ export class FakeSourceProvider implements CloudProvider {
   readonly id = 'mega';
   readonly capabilities = NOOP_CAPS;
   readonly deleted: string[] = [];
+  /** File ids that cannot be downloaded, like a Google Doc. */
+  readonly unavailable = new Set<string>();
   private files = new Map<string, { size: number; seed: number; name: string; modified?: Date }>();
 
   private folders = new Map<string, { name: string; parent: string; modified?: Date }>();
@@ -77,7 +79,7 @@ export class FakeSourceProvider implements CloudProvider {
   }
   listFiles(parent?: string | null): Promise<CloudObject[]> {
     return Promise.resolve(
-      [...this.files].filter(([id]) => (this.parentOf.get(id) ?? parent) === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified })),
+      [...this.files].filter(([id]) => (this.parentOf.get(id) ?? parent) === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified, unavailable: this.unavailable.has(id) ? 'not a file' : undefined })),
     );
   }
   getMetadata(id: string): Promise<CloudObject> {

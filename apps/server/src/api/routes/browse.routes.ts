@@ -17,18 +17,28 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
   // Combined folders + files listing for the dual-pane browser.
   app.get('/accounts/:id/browse', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const { parentId } = req.query as { parentId?: string };
+    const { parentId, fresh } = req.query as { parentId?: string; fresh?: string };
     const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     try {
+      // A MEGA account is read once and kept for a while: Refresh reads it again.
+      if (fresh) ctx.engine.getRegistry().invalidate(id);
       const provider = await ctx.engine.getRegistry().connect(account);
       const [folders, files] = await Promise.all([
         provider.listFolders(parentId ?? null),
         provider.listFiles(parentId ?? null),
       ]);
+      const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, 'en', { numeric: true });
+      const parents = await provider.withSubfolders?.(folders.map((f) => f.id)).catch(() => undefined);
       return {
-        folders: folders.map((f) => ({ id: f.id, name: f.name, isFolder: true })),
-        files: files.map((f) => ({ id: f.id, name: f.name, size: f.size, isFolder: false })),
+        folders: folders.sort(byName).map((f) => ({
+          id: f.id,
+          name: f.name,
+          isFolder: true,
+          size: provider.folderSize?.(f.id),
+          hasSubfolders: parents ? parents.has(f.id) : true,
+        })),
+        files: files.sort(byName).map((f) => ({ id: f.id, name: f.name, size: f.size, isFolder: false, unavailable: f.unavailable })),
       };
     } catch (err) {
       ctx.engine.getRegistry().invalidate(id);
@@ -53,17 +63,26 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
     }
   });
 
-  // Metadata for a single node — used to open a folder pasted as a link/ID.
-  app.get('/accounts/:id/meta', async (req, reply) => {
+  // The folders from the top of the account down to this one, so a folder that was
+  // searched for or pasted as a link still has an "up".
+  app.get('/accounts/:id/path', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const { fileId } = req.query as { fileId?: string };
+    const { folderId } = req.query as { folderId?: string };
     const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
-    if (!fileId) return reply.status(400).send({ statusCode: 400, error: 'BadRequest', message: 'fileId required' });
+    if (!folderId) return reply.status(400).send({ statusCode: 400, error: 'BadRequest', message: 'folderId required' });
     try {
       const provider = await ctx.engine.getRegistry().connect(account);
-      const m = await provider.getMetadata(fileId);
-      return { id: m.id, name: m.name, isFolder: m.isFolder };
+      const [root, folder] = await Promise.all([provider.getMetadata('root'), provider.getMetadata(folderId)]);
+      if (!folder.isFolder) return reply.status(400).send({ statusCode: 400, error: 'BadRequest', message: 'This link is not a folder' });
+      const path: { id: string; name: string }[] = [];
+      let at: typeof folder | null = folder;
+      while (at && at.id !== root.id && path.length < 100) {
+        path.unshift({ id: at.id, name: at.name });
+        // The folder above may not be shared with this account: then the path starts here.
+        at = at.parentId ? await provider.getMetadata(at.parentId).catch(() => null) : null;
+      }
+      return { path };
     } catch (err) {
       return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: (err as Error).message });
     }

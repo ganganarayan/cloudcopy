@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import pLimit from 'p-limit';
 import { ProviderError, type ChunkResult, type CloudObject, type CloudProvider, type UploadSession } from '@cloudcopy/provider-sdk';
 import type { JobMode, JobState } from '@cloudcopy/shared';
@@ -20,6 +20,10 @@ import { planFolder, type PlannedFile } from './conflicts.js';
 import { DestFolders } from './folders.js';
 
 const MAX_FILE_ATTEMPTS = 5;
+/** A destination that keeps losing its upload must not have the file sent to it forever. */
+const MAX_RESTARTS = 10;
+/** Speed is measured over this much time. */
+const SPEED_WINDOW_MS = 30_000;
 const POLL_INTERVAL_MS = 2000;
 const INSERT_BATCH = 1000;
 /** Outages do not use up a file's attempts, up to this many waits (about 8 hours at the longest hold). */
@@ -84,6 +88,8 @@ export class TransferEngine {
   private lastChunkAt = 0;
   private pumpFailing = false;
   private readonly outageWaits = new Map<string, number>();
+  /** jobId -> bytes sent lately, for the live speed. */
+  private readonly meters = new Map<string, { since: number; sent: { at: number; bytes: number }[] }>();
 
   constructor(
     private readonly config: AppConfig,
@@ -137,6 +143,12 @@ export class TransferEngine {
       .update(jobs)
       .set({ state: 'running', updatedAt: new Date() })
       .where(inArray(jobs.state, ['retrying']));
+    // Jobs stopped while their files were still being listed: nothing is stored yet, so list again.
+    const unplanned = await this.db
+      .select({ id: jobs.id })
+      .from(jobs)
+      .where(inArray(jobs.state, ['queued', 'preparing', 'scanning', 'planning']));
+    for (const { id } of unplanned) this.prepare(id);
     // Finished jobs whose folder dates were cut short by a stop or an outage.
     const undated = await this.db
       .selectDistinct({ id: jobs.id })
@@ -166,13 +178,29 @@ export class TransferEngine {
       .returning({ id: jobs.id });
     if (!job) throw new Error('job insert failed');
     await this.events.append('JobCreated', { jobId: job.id, name: input.name }, input.userId);
-    void this.prepareJob(job.id).catch((err) => {
-      this.log.error('engine', 'prepareJob failed', { err: (err as Error).message }, { jobId: job.id });
-      this.failJob(job.id, (err as Error).message).catch((again: unknown) =>
-        this.log.error('engine', 'job could not be marked failed', { err: String(again) }, { jobId: job.id }),
+    this.prepare(job.id);
+    return job.id;
+  }
+
+  private prepare(jobId: string): void {
+    void this.prepareJob(jobId).catch((err) => {
+      this.log.error('engine', 'prepareJob failed', { err: (err as Error).message }, { jobId });
+      this.failJob(jobId, (err as Error).message).catch((again: unknown) =>
+        this.log.error('engine', 'job could not be marked failed', { err: String(again) }, { jobId }),
       );
     });
-    return job.id;
+  }
+
+  /** What a job is doing right now: bytes per second, and how many files are on their way. */
+  live(jobId: string): { speedBps: number; activeFiles: number } {
+    const activeFiles = [...this.active.values()].filter((e) => e.jobId === jobId).length;
+    const meter = this.meters.get(jobId);
+    if (!meter || activeFiles === 0) return { speedBps: 0, activeFiles };
+    const now = Date.now();
+    meter.sent = meter.sent.filter((s) => now - s.at < SPEED_WINDOW_MS);
+    const bytes = meter.sent.reduce((a, s) => a + s.bytes, 0);
+    const span = Math.max(1000, Math.min(SPEED_WINDOW_MS, now - meter.since));
+    return { speedBps: Math.round((bytes * 1000) / span), activeFiles };
   }
 
   private async prepareJob(jobId: string): Promise<void> {
@@ -192,7 +220,7 @@ export class TransferEngine {
     const planned: PlannedFile[] = [];
     const byFolder = new Map<string, ScannedFile[]>();
     for (const f of scanned) {
-      const reason = filterReason(f, opts);
+      const reason = f.unavailable ?? filterReason(f, opts);
       if (reason) {
         planned.push({ file: f, destName: f.name, replaces: [], skipReason: reason });
         continue;
@@ -222,6 +250,8 @@ export class TransferEngine {
     const survivors = planned.filter((p) => !p.skipReason);
     const skipped = planned.filter((p) => p.skipReason);
     const totalBytes = survivors.reduce((a, p) => a + p.file.sizeBytes, 0);
+
+    if ((await this.getJob(jobId))?.state === 'cancelled') return; // while the files were being listed
 
     // PostgreSQL takes at most 65,535 parameters per statement, so insert in batches.
     // One transaction: the job has either all of its files or none.
@@ -363,11 +393,13 @@ export class TransferEngine {
   }
 
   async cancel(jobId: string): Promise<void> {
-    await this.setJobState(jobId, 'cancelled');
+    const now = new Date();
+    await this.db.update(jobs).set({ state: 'cancelled', finishedAt: now, updatedAt: now }).where(eq(jobs.id, jobId));
     await this.db
       .update(jobFiles)
-      .set({ state: 'cancelled', updatedAt: new Date() })
+      .set({ state: 'cancelled', claimedBy: null, finishedAt: now, updatedAt: now })
       .where(and(eq(jobFiles.jobId, jobId), inArray(jobFiles.state, ['pending', 'downloading', 'uploading'])));
+    for (const e of this.active.values()) if (e.jobId === jobId) e.ac.abort(); // stop what is on its way
     this.publishJobState(jobId, 'cancelled');
     await this.events.append('JobCancelled', { jobId });
   }
@@ -527,10 +559,12 @@ export class TransferEngine {
       if (!file) break;
       const ac = new AbortController();
       this.active.set(file.id, { ac, jobId: file.jobId });
+      if (!this.meters.has(file.jobId)) this.meters.set(file.jobId, { since: Date.now(), sent: [] });
       void this.limit(() => this.transferFile(file, ac.signal))
         .catch((err) => this.log.error('engine', 'transferFile crashed', { err: (err as Error).message }, { jobFileId: file.id }))
         .finally(() => {
           this.active.delete(file.id);
+          if (![...this.active.values()].some((e) => e.jobId === file.jobId)) this.meters.delete(file.jobId);
           void this.pump();
         });
     }
@@ -628,6 +662,7 @@ export class TransferEngine {
         this.lastChunkAt = Date.now();
         this.holdUntil = 0;
         this.holds = 0;
+        this.meters.get(file.jobId)?.sent.push({ at: this.lastChunkAt, bytes: chunk.length });
         this.metrics.transferBytesTotal.inc({ provider: dest.id }, chunk.length);
 
         if (result.done) {
@@ -636,7 +671,7 @@ export class TransferEngine {
           destMd5 = result.file.checksum?.value;
           await this.addAccountUsage(job.destAccountId, chunk.length);
         } else {
-          await this.checkpoint(file.id, session.sessionUri, offset, job.id, chunk.length);
+          await this.checkpoint(file.id, session.sessionUri, offset);
           // Count this chunk against the destination account's daily cap. If the
           // account just crossed the cap, stop here and requeue: the file keeps
           // its checkpoint and resumes automatically once the 24h window resets.
@@ -876,7 +911,7 @@ export class TransferEngine {
     const message = 'Checksum mismatch: the copy differs from the source';
     this.log.error('engine', message, { path: file.sourcePath, destFileId }, { jobId: file.jobId, jobFileId: file.id });
     await this.db.update(uploadSessions).set({ state: 'aborted' }).where(eq(uploadSessions.jobFileId, file.id));
-    await this.db.update(jobFiles).set({ committedOffset: 0 }).where(eq(jobFiles.id, file.id));
+    await this.setOffset(file.id, 0);
     await withRetry(() => dest.delete(destFileId), { signal }).catch((err: Error) =>
       this.log.warn('engine', 'damaged copy could not be moved to trash', { destFileId, err: err.message }, { jobFileId: file.id }),
     );
@@ -909,7 +944,7 @@ export class TransferEngine {
       });
       if (probe?.status === 'open') {
         if (probe.committedOffset !== file.committedOffset) {
-          await this.db.update(jobFiles).set({ committedOffset: probe.committedOffset }).where(eq(jobFiles.id, file.id));
+          await this.setOffset(file.id, probe.committedOffset);
         }
         return { session, committedOffset: probe.committedOffset };
       }
@@ -946,24 +981,31 @@ export class TransferEngine {
       lastOffset: 0,
       expiresAt: session.expiresAt ? new Date(session.expiresAt) : null,
     });
-    await this.db.update(jobFiles).set({ committedOffset: 0 }).where(eq(jobFiles.id, file.id));
+    await this.setOffset(file.id, 0);
     return { session, committedOffset: 0 };
   }
 
-  private async checkpoint(fileId: string, sessionUri: string, offset: number, jobId: string, delta: number): Promise<void> {
-    await this.db
-      .update(jobFiles)
-      .set({ committedOffset: offset, claimHeartbeatAt: new Date(), updatedAt: new Date() })
-      .where(eq(jobFiles.id, fileId));
+  private async checkpoint(fileId: string, sessionUri: string, offset: number): Promise<void> {
+    await this.setOffset(fileId, offset);
     await this.db.update(uploadSessions).set({ lastOffset: offset, updatedAt: new Date() }).where(eq(uploadSessions.sessionUri, sessionUri));
-    await this.db
-      .update(jobs)
-      .set({ transferredBytes: sql`${jobs.transferredBytes} + ${delta}`, updatedAt: new Date() })
-      .where(eq(jobs.id, jobId));
+  }
+
+  /** The job's total always moves together with its files, also back when a file starts over. */
+  private async setOffset(fileId: string, offset: number): Promise<void> {
+    await this.db.execute(sql`
+      WITH old AS (SELECT id, job_id, committed_offset AS was FROM job_files WHERE id = ${fileId} FOR UPDATE),
+      moved AS (
+        UPDATE job_files f SET committed_offset = ${offset}::bigint, claim_heartbeat_at = now(), updated_at = now()
+        FROM old WHERE f.id = old.id
+      )
+      UPDATE jobs j SET transferred_bytes = GREATEST(0, j.transferred_bytes + ${offset}::bigint - old.was), updated_at = now()
+      FROM old WHERE j.id = old.job_id
+    `);
   }
 
   private async completeFile(file: ClaimedFile, userId: string, destFileId?: string, md5?: string, verified?: boolean): Promise<void> {
     this.outageWaits.delete(file.id);
+    await this.setOffset(file.id, file.sizeBytes);
     await this.db
       .update(jobFiles)
       .set({
@@ -972,7 +1014,6 @@ export class TransferEngine {
         destFileId: destFileId ?? null,
         auxMd5Hex: md5 ?? null,
         verified: verified ?? null,
-        committedOffset: file.sizeBytes,
         claimedBy: null,
         finishedAt: new Date(),
         updatedAt: new Date(),
@@ -994,9 +1035,10 @@ export class TransferEngine {
     if (pe) this.metrics.providerErrorsTotal.inc({ provider: 'engine', code: pe.code });
 
     // Session expired mid-stream → restart this file from scratch.
-    if (pe?.code === 'session_expired') {
+    if (pe?.code === 'session_expired' && file.attempt < MAX_RESTARTS) {
       await this.db.update(uploadSessions).set({ state: 'expired' }).where(eq(uploadSessions.jobFileId, file.id));
-      await this.db.update(jobFiles).set({ state: 'pending', committedOffset: 0, claimedBy: null, error: message }).where(eq(jobFiles.id, file.id));
+      await this.setOffset(file.id, 0);
+      await this.db.update(jobFiles).set({ state: 'pending', claimedBy: null, error: message }).where(eq(jobFiles.id, file.id));
       return;
     }
 
@@ -1060,7 +1102,12 @@ export class TransferEngine {
       .from(jobFiles)
       .where(and(eq(jobFiles.jobId, jobId), eq(jobFiles.state, 'failed')));
     const finalState = (failed[0]?.n ?? 0) > 0 ? 'failed' : 'completed';
-    await this.db.update(jobs).set({ state: finalState, finishedAt: new Date(), updatedAt: new Date() }).where(eq(jobs.id, jobId));
+    const ended = await this.db
+      .update(jobs)
+      .set({ state: finalState, finishedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(jobs.id, jobId), ne(jobs.state, 'cancelled')))
+      .returning({ id: jobs.id });
+    if (ended.length === 0) return;
     this.publishJobState(jobId, finalState);
     await this.events.append(finalState === 'completed' ? 'JobCompleted' : 'JobFailed', { jobId }, userId);
     void this.dateFolders(jobId);
@@ -1085,7 +1132,8 @@ export class TransferEngine {
   }
 
   private async setJobState(jobId: string, state: (typeof jobs.state.enumValues)[number]): Promise<void> {
-    await this.db.update(jobs).set({ state, updatedAt: new Date() }).where(eq(jobs.id, jobId));
+    // Cancelled is final: a job cancelled while it was being prepared must not start after all.
+    await this.db.update(jobs).set({ state, updatedAt: new Date() }).where(and(eq(jobs.id, jobId), ne(jobs.state, 'cancelled')));
   }
 
   private async failJob(jobId: string, error: string): Promise<void> {

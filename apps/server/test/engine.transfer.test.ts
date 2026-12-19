@@ -233,6 +233,122 @@ describe('transfer engine (fake providers)', () => {
     }
   });
 
+  const start = (engine: TransferEngine, name: string, ids: string[], isFolder = false) =>
+    engine.createJob({
+      userId, name, sourceAccountId, destAccountId, destFolderId: 'dest-root',
+      sourceSelection: ids.map((id) => ({ nodeId: id, path: id, isFolder: isFolder && id.startsWith('dir') })),
+    });
+  const jobRow = (id: string) => handle.db.select().from(jobs).where(eq(jobs.id, id)).then((r) => r[0]!);
+  const ended = (id: string) => poll(() => jobRow(id), (j) => ['completed', 'failed', 'cancelled'].includes(j.state));
+
+  it('counts every byte once, also when the destination loses an upload half way', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    source.addFile('count-small', 1000, 1);
+    source.addFile('count-big', 1_000_000, 2);
+    const upload = dest.uploadChunk.bind(dest);
+    let lost = false;
+    dest.uploadChunk = (session, buf, offset, total) => {
+      if (!lost && offset > 300_000) {
+        lost = true;
+        dest.uploads.delete(session.sessionUri);
+      }
+      return upload(session, buf, offset, total);
+    };
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      const job = await ended(await start(engine, 'count', ['count-small', 'count-big']));
+      expect(lost).toBe(true);
+      expect(job).toMatchObject({ state: 'completed', totalBytes: 1_001_000, transferredBytes: 1_001_000, completedFiles: 2 });
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('gives up on a destination that loses every upload', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    source.addFile('lost', 600_000, 1);
+    dest.uploadChunk = () => Promise.reject(new ProviderError('session_expired', 'gone again'));
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      expect(await ended(await start(engine, 'lost', ['lost']))).toMatchObject({ state: 'failed', failedFiles: 1 });
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('shows a live speed, and cancel stops the file that is on its way', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    source.addFile('slow', 20 * 262_144, 1);
+    const upload = dest.uploadChunk.bind(dest);
+    dest.uploadChunk = async (...a) => {
+      await new Promise((r) => setTimeout(r, 150));
+      return upload(...a);
+    };
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      const id = await start(engine, 'slow', ['slow']);
+      await poll(() => jobRow(id), (j) => j.transferredBytes > 300_000);
+      expect(engine.live(id)).toMatchObject({ activeFiles: 1 });
+      expect(engine.live(id).speedBps).toBeGreaterThan(0);
+      await engine.cancel(id);
+      await poll(async () => engine.live(id), (l) => l.activeFiles === 0);
+      const job = await jobRow(id);
+      expect(job.state).toBe('cancelled');
+      expect(job.finishedAt).not.toBeNull();
+      expect(job.transferredBytes).toBeLessThan(job.totalBytes);
+      expect(dest.tree('dest-root')).toEqual([]);
+      expect(engine.live(id)).toEqual({ speedBps: 0, activeFiles: 0 });
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('continues a job that was stopped while its files were being listed', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    source.addFile('listed', 1000, 1);
+    const [job] = await handle.db
+      .insert(jobs)
+      .values({
+        userId, name: 'stopped early', sourceAccountId, destAccountId, destFolderId: 'dest-root', state: 'scanning',
+        sourceSelection: [{ nodeId: 'listed', path: 'listed', isFolder: false }],
+      })
+      .returning({ id: jobs.id });
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      expect(await ended(job!.id)).toMatchObject({ state: 'completed', completedFiles: 1 });
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('copies a file once when its folder is selected too, and skips what is not a file', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    source.addFolder('dir-a', 'A', 'top');
+    source.addFile('in-a', 1000, 1);
+    source.addFile('doc', 0, 1);
+    source.place('in-a', 'dir-a');
+    source.place('doc', 'dir-a');
+    source.unavailable.add('doc');
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      const job = await ended(await start(engine, 'both', ['in-a', 'dir-a'], true));
+      expect(job).toMatchObject({ state: 'completed', completedFiles: 1, skippedFiles: 1 });
+      expect(dest.tree('dest-root')).toEqual(['A/in-a.bin']);
+    } finally {
+      await engine.stop();
+    }
+  });
+
   it('move mode deletes the source after a verified transfer', async () => {
     const source = new FakeSourceProvider();
     const dest = new FakeDestProvider();

@@ -1,0 +1,391 @@
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import {
+  allUnits,
+  api,
+  formatBytes,
+  formatDuration,
+  formatIST,
+  formatSpeed,
+  PROVIDER_NAMES,
+  type Account,
+  type ConflictAction,
+  type Job,
+  type JobFile,
+} from './api.js';
+
+const ACTIVE = new Set(['queued', 'preparing', 'scanning', 'planning', 'running', 'retrying', 'paused']);
+export const isActive = (j: Job) => ACTIVE.has(j.state);
+
+export interface FileProgress {
+  committedOffset: number;
+  sizeBytes: number;
+  bps: number;
+  etaSec: number | null;
+}
+
+interface Shared {
+  accounts: Account[];
+  fileProgress: Map<string, FileProgress>;
+  /** Grows with every finished file. */
+  filesVersion: number;
+  onChanged: () => void;
+  onError: (message: string) => void;
+}
+
+const CHOICES: [ConflictAction, string][] = [
+  ['skip', 'Skip'],
+  ['replace', 'Replace'],
+  ['rename', 'Keep both'],
+];
+
+const took = (j: Job) => {
+  if (!j.startedAt) return 0;
+  const end = j.finishedAt && !isActive(j) ? Date.parse(j.finishedAt) : Date.now();
+  return Math.max(0, (end - Date.parse(j.startedAt)) / 1000);
+};
+const cloudOf = (accounts: Account[], id: string) => PROVIDER_NAMES[accounts.find((a) => a.id === id)?.providerId ?? ''] ?? 'Cloud';
+const route = (accounts: Account[], j: Job) =>
+  `${cloudOf(accounts, j.sourceAccountId)} → ${cloudOf(accounts, j.destAccountId)}${j.destFolderPath ? `: ${j.destFolderPath}` : ''}`;
+
+/** Runs an action, then refreshes. Errors are shown, never lost. */
+const runner = (s: Shared) => (work: Promise<unknown>) => void work.then(s.onChanged, (e: Error) => s.onError(e.message));
+
+// ── Current Transfers ───────────────────────────────────────────────────────────
+
+export function CurrentTransfers({ jobs, onLog, ...shared }: Shared & { jobs: Job[]; onLog: () => void }) {
+  const current = jobs.filter(isActive).reverse(); // first started, first served
+  if (current.length === 0) {
+    return (
+      <div className="space-y-3">
+        <h2 className="text-xl font-semibold">Current Transfers</h2>
+        <p className="text-slate-400">
+          Nothing is being transferred right now. Finished transfers are in the{' '}
+          <button className="underline text-slate-200" onClick={onLog}>
+            Log
+          </button>
+          .
+        </p>
+      </div>
+    );
+  }
+  const sum = (of: (j: Job) => number) => current.reduce((a, j) => a + of(j), 0);
+  const moving = current.filter((j) => j.activeFiles > 0).length;
+  const done = sum((j) => j.transferredBytes);
+  const stats: [string, string, string?][] = [
+    ['Speed now', ...formatSpeed(sum((j) => j.speedBps))],
+    ['Transferred', formatBytes(done), allUnits(done)],
+    ['Files copied', `${sum((j) => j.completedFiles)} of ${sum((j) => j.totalFiles)}`],
+    ['Transfers', `${moving} running`, current.length > moving ? `${current.length - moving} waiting or paused` : undefined],
+  ];
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-xl font-semibold">Current Transfers</h2>
+        <p className="text-sm text-slate-400 mt-1">They run on the server. You can close this window and they go on.</p>
+      </div>
+      <dl className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        {stats.map(([label, value, detail]) => (
+          <div key={label} className="border border-slate-700 rounded-lg p-4 bg-slate-900/40">
+            <dt className="text-sm text-slate-400">{label}</dt>
+            <dd className="mt-1">
+              <span className="block text-2xl font-semibold tabular-nums">{value}</span>
+              {detail && <span className="block text-sm text-slate-400 tabular-nums">{detail}</span>}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <div className="space-y-4">
+        {current.map((j) => (
+          <CurrentJob key={j.id} job={j} someoneRuns={moving > 0} {...shared} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function stateText(j: Job, someoneRuns: boolean): [string, string] {
+  if (j.state === 'paused') return ['Paused', 'bg-amber-900 text-amber-200'];
+  if (j.state !== 'running') return ['Listing files', 'bg-slate-700 text-slate-200'];
+  if (j.activeFiles > 0) return ['Running', 'bg-sky-900 text-sky-200'];
+  if (j.conflicts > 0 && j.completedFiles + j.failedFiles + j.conflicts >= j.totalFiles) return ['Needs your choice', 'bg-amber-900 text-amber-200'];
+  return [someoneRuns ? 'Waiting in line' : 'Waiting', 'bg-slate-700 text-slate-200'];
+}
+
+function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; someoneRuns: boolean }) {
+  const run = runner(shared);
+  const [open, setOpen] = useState(false);
+  const pct = j.totalBytes > 0 ? Math.min(100, (j.transferredBytes / j.totalBytes) * 100) : 0;
+  const [speed, speedDetail] = formatSpeed(j.speedBps);
+  const left = j.totalBytes - j.transferredBytes;
+  const [text, color] = stateText(j, someoneRuns);
+  const facts: [string, string, string?][] = [
+    ['Speed', speed, speedDetail],
+    ['Transferred', `${formatBytes(j.transferredBytes)} of ${formatBytes(j.totalBytes)}`, allUnits(j.transferredBytes)],
+    ['Time left', j.speedBps > 0 ? formatDuration(left / j.speedBps) : '-', `${formatDuration(took(j))} so far`],
+    ['Started', j.startedAt ? formatIST(j.startedAt) : 'Not yet'],
+  ];
+  return (
+    <section className="border border-slate-700 rounded-lg p-4 bg-slate-900/40">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="font-medium truncate">{j.name}</h3>
+          <p className="text-sm text-slate-400 break-words">{route(shared.accounts, j)}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className={`text-xs px-2 py-0.5 rounded ${color}`}>{text}</span>
+          {j.state === 'running' && <Btn label="Pause" onClick={() => run(api.jobAction(j.id, 'pause'))} />}
+          {j.state === 'paused' && <Btn label="Resume" onClick={() => run(api.jobAction(j.id, 'resume'))} />}
+          <Btn label="Cancel" onClick={() => run(api.jobAction(j.id, 'cancel'))} />
+        </div>
+      </div>
+      <div
+        className="h-2 bg-slate-800 rounded overflow-hidden mt-3"
+        role="progressbar"
+        aria-label={`Progress of ${j.name}`}
+        aria-valuenow={Math.round(pct)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div className="h-full bg-sky-500 transition-[width]" style={{ width: `${pct}%` }} />
+      </div>
+      <dl className="grid grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-3 mt-3 text-sm">
+        {facts.map(([label, value, detail]) => (
+          <div key={label}>
+            <dt className="text-slate-400">{label}</dt>
+            <dd className="tabular-nums">
+              {value}
+              {detail && <span className="block text-xs text-slate-400">{detail}</span>}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {j.conflicts > 0 && (
+        <div className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm flex flex-wrap items-center gap-2">
+          <span className="flex-1 min-w-60">
+            {j.conflicts === 1 ? '1 file already exists' : `${j.conflicts} files already exist`} in {cloudOf(shared.accounts, j.destAccountId)}. Open
+            the list to choose one by one, or for all:
+          </span>
+          {CHOICES.map(([action, label]) => (
+            <Btn key={action} label={j.conflicts === 1 ? label : `${label} (all)`} onClick={() => run(api.resolveConflicts(j.id, action))} />
+          ))}
+        </div>
+      )}
+      <button className="mt-3 text-sm text-slate-300 hover:text-white" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {open ? '-' : '+'} Files: {j.completedFiles} of {j.totalFiles} copied
+        {j.failedFiles > 0 && <span className="text-red-400">, {j.failedFiles} failed</span>}
+        {j.skippedFiles > 0 && <span className="text-amber-400">, {j.skippedFiles} skipped</span>}
+      </button>
+      {open && <FileList job={j} live {...shared} />}
+    </section>
+  );
+}
+
+// ── Log ─────────────────────────────────────────────────────────────────────────
+
+const RESULT: Record<string, [string, string]> = {
+  completed: ['Finished', 'text-emerald-400'],
+  failed: ['Failed', 'text-red-400'],
+  cancelled: ['Cancelled', 'text-amber-400'],
+};
+
+export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
+  const run = runner(shared);
+  const [older, setOlder] = useState<Job[]>([]);
+  const [more, setMore] = useState(true);
+  const [open, setOpen] = useState<string | null>(null);
+
+  const newest = new Set(jobs.map((j) => j.id));
+  const all = [...jobs, ...older.filter((j) => !newest.has(j.id))];
+  const loadOlder = () =>
+    api.listJobs(all.length).then(
+      (page) => {
+        setOlder((o) => [...o, ...page]);
+        setMore(page.length === 100);
+      },
+      (e: Error) => shared.onError(e.message),
+    );
+
+  const ended = all.filter((j) => j.state === 'completed' || j.state === 'failed');
+  const good = ended.filter((j) => j.state === 'completed').length;
+  const sum = (of: (j: Job) => number) => all.reduce((a, j) => a + of(j), 0);
+  const stats: [string, string][] = [
+    ['Transfers', String(all.length)],
+    ['Files copied', String(sum((j) => j.completedFiles))],
+    ['Data copied', formatBytes(sum((j) => j.transferredBytes))],
+    ['Finished without errors', ended.length > 0 ? `${Math.round((good / ended.length) * 100)}%` : '-'],
+  ];
+
+  return (
+    <div className="space-y-6">
+      <h2 className="text-xl font-semibold">Log</h2>
+      {all.length === 0 ? (
+        <p className="text-slate-400">No transfers yet. Each one is listed here with its date, files, size and duration.</p>
+      ) : (
+        <>
+          <dl className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            {stats.map(([label, value]) => (
+              <div key={label} className="border border-slate-700 rounded-lg p-4 bg-slate-900/40">
+                <dt className="text-sm text-slate-400">{label}</dt>
+                <dd className="text-2xl font-semibold mt-1 tabular-nums">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <div className="overflow-x-auto border border-slate-700 rounded-lg">
+            <table className="w-full text-sm whitespace-nowrap">
+              <thead className="bg-slate-900 text-left text-slate-400">
+                <tr>
+                  {['Started', 'Transfer', 'Files', 'Size', 'Duration', 'Average speed', 'Result'].map((h) => (
+                    <th key={h} className="px-3 py-2 font-medium">
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {all.map((j) => {
+                  const sec = took(j);
+                  const [text, color] = RESULT[j.state] ?? ['In progress', 'text-sky-400'];
+                  return (
+                    <Fragment key={j.id}>
+                      <tr className="border-t border-slate-800 align-top tabular-nums">
+                        <td className="px-3 py-2">{formatIST(j.startedAt ?? j.createdAt)}</td>
+                        <td className="px-3 py-2 whitespace-normal min-w-64">
+                          <button className="text-left hover:text-sky-400" aria-expanded={open === j.id} onClick={() => setOpen(open === j.id ? null : j.id)}>
+                            <span className="text-slate-400">{open === j.id ? '-' : '+'}</span> {j.name}
+                          </button>
+                          <span className="block text-slate-400 break-words">{route(shared.accounts, j)}</span>
+                          {j.error && <span className="block text-red-400 break-words">{j.error}</span>}
+                        </td>
+                        <td className="px-3 py-2">
+                          {j.completedFiles} of {j.totalFiles}
+                          {j.failedFiles > 0 && <span className="block text-red-400">{j.failedFiles} failed</span>}
+                          {j.skippedFiles > 0 && <span className="block text-amber-400">{j.skippedFiles} skipped</span>}
+                        </td>
+                        <td className="px-3 py-2" title={allUnits(j.transferredBytes)}>
+                          {formatBytes(j.transferredBytes)}
+                        </td>
+                        <td className="px-3 py-2">{j.startedAt ? formatDuration(sec) : '-'}</td>
+                        <td className="px-3 py-2">{j.transferredBytes > 0 && sec > 0 ? formatSpeed(j.transferredBytes / Math.max(1, sec))[0] : '-'}</td>
+                        <td className={`px-3 py-2 ${color}`}>
+                          {text}
+                          {!isActive(j) && j.failedFiles > 0 && (
+                            <span className="block mt-1 text-slate-200">
+                              <Btn label="Retry failed files" onClick={() => run(api.jobAction(j.id, 'retry'))} />
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                      {open === j.id && (
+                        <tr>
+                          <td colSpan={7} className="px-3 pb-3 whitespace-normal">
+                            <FileList job={j} live={isActive(j)} {...shared} />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {more && all.length >= 100 && <Btn label="Show older transfers" onClick={() => void loadOlder()} />}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ── files of one transfer ───────────────────────────────────────────────────────
+
+function FileList({ job, live, fileProgress, filesVersion, ...shared }: Shared & { job: Job; live: boolean }) {
+  const [files, setFiles] = useState<JobFile[] | null>(null);
+  const load = useCallback(() => api.jobFiles(job.id).then(setFiles).catch(() => {}), [job.id]);
+  useEffect(() => void load(), [load, filesVersion, job.state, job.conflicts]);
+  useEffect(() => {
+    if (!live) return;
+    const t = setInterval(load, 3000);
+    return () => clearInterval(t);
+  }, [live, load]);
+
+  if (!files) return <p className="mt-2 text-sm text-slate-400">Loading files…</p>;
+  if (files.length === 0) return <p className="mt-2 text-sm text-slate-400">No files listed yet.</p>;
+  return (
+    <ul className="mt-2 border-t border-slate-800 pt-2 space-y-1.5 max-h-96 overflow-auto">
+      {files.map((f) => (
+        <FileRow key={f.id} jobId={job.id} file={f} progress={fileProgress.get(f.id)} act={(w) => void w.then(load, (e: Error) => shared.onError(e.message)).then(shared.onChanged)} />
+      ))}
+      {files.length === 2000 && <li className="text-sm text-slate-400">Only the first 2,000 files are shown.</li>}
+    </ul>
+  );
+}
+
+function FileRow({
+  jobId,
+  file: f,
+  progress,
+  act,
+}: {
+  jobId: string;
+  file: JobFile;
+  progress?: FileProgress;
+  act: (work: Promise<unknown>) => void;
+}) {
+  const moving = f.state === 'downloading' || f.state === 'uploading';
+  const done = moving ? Math.max(f.committedOffset, progress?.committedOffset ?? 0) : f.committedOffset;
+  const ended = ['completed', 'cancelled', 'skipped', 'failed'].includes(f.state);
+  const pct = f.size > 0 ? Math.min(100, (done / f.size) * 100) : 0;
+
+  return (
+    <li className="text-sm">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="flex-1 min-w-40 truncate" title={f.path}>
+          {f.path}
+        </span>
+        {f.conflict ? (
+          <>
+            <span className="text-amber-400">already exists ({formatBytes(f.size)} in the source)</span>
+            <span className="flex gap-1">
+              {CHOICES.map(([action, label]) => (
+                <Btn key={action} label={label} onClick={() => act(api.resolveConflicts(jobId, action, f.id))} />
+              ))}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="text-slate-400 tabular-nums">
+              {ended || done === 0 ? formatBytes(f.size) : `${formatBytes(done)} of ${formatBytes(f.size)}`}
+              {moving && progress && progress.bps > 0 && `, ${formatSpeed(progress.bps)[0]}`}
+            </span>
+            {f.state === 'completed' && <span className="text-emerald-400">copied{f.finishedAt ? ` ${formatIST(f.finishedAt)}` : ''}</span>}
+            {f.state === 'failed' && <span className="text-red-400 break-words">failed{f.error ? `: ${f.error}` : ''}</span>}
+            {f.state === 'skipped' && <span className="text-amber-400">skipped{f.error ? `: ${f.error}` : ''}</span>}
+            {f.state === 'cancelled' && <span className="text-amber-400">cancelled</span>}
+            {f.paused && !ended && <span className="text-amber-400">paused</span>}
+            {!ended && (
+              <span className="flex gap-1">
+                <Btn
+                  label={f.paused ? 'Resume' : 'Pause'}
+                  onClick={() => act(api.fileAction(jobId, f.id, f.paused ? 'resume' : 'pause'))}
+                />
+                <Btn label="Cancel" onClick={() => act(api.fileAction(jobId, f.id, 'cancel'))} />
+              </span>
+            )}
+          </>
+        )}
+      </div>
+      {!ended && !f.conflict && done > 0 && (
+        <div className="h-1 bg-slate-800 rounded overflow-hidden mt-1">
+          <div className={`h-full ${f.paused ? 'bg-amber-500' : 'bg-sky-500'}`} style={{ width: `${pct}%` }} />
+        </div>
+      )}
+    </li>
+  );
+}
+
+function Btn({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button className="text-xs px-2 py-1 rounded bg-slate-700 hover:bg-slate-600" onClick={onClick}>
+      {label}
+    </button>
+  );
+}

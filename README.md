@@ -1,6 +1,6 @@
 # Cloud Copy
 
-Streams files **directly between cloud providers** (MEGA → Google Drive) through a server — data never touches your disk and never routes through your PC. Close the browser or shut off your machine and transfers keep running; they survive server restarts by checkpointing to PostgreSQL. Chunked, resumable, multi-terabyte capable.
+Streams files **directly between cloud providers** (MEGA ↔ Google Drive, both ways) through a server — data never touches your disk and never routes through your PC. Close the browser or shut off your machine and transfers keep running; they survive server restarts by checkpointing to PostgreSQL. Chunked, resumable, multi-terabyte capable.
 
 ## Run it locally (no Docker needed)
 
@@ -13,7 +13,7 @@ npm run dev:web      # in a second terminal → Vite UI on http://localhost:5173
 `npm run dev` needs no configuration: it spins up a persistent embedded PostgreSQL under `.dev/` and generates a local credentials key. Open **http://localhost:5173**.
 
 - **MEGA**: enter email + password in the Accounts panel → browse and select files/folders on the left.
-- **Google Drive**: needs a Google OAuth client (below). Once configured, click **Connect**, pick a destination folder on the right, hit **Transfer**, and watch live progress.
+- **Google Drive**: needs a Google OAuth client (below). Once configured, click **Connect**. Tick files or folders and press **Transfer** (the arrows choose the direction), or drag them to the other side. **Current Transfers** shows live speed and totals, **Log** keeps date, files, size and duration of every transfer.
 
 Prefer your own Postgres? Set `DATABASE_URL` and `CREDENTIALS_KEY` (see `.env.example`) and use `npm run dev:external`.
 
@@ -65,6 +65,7 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 
 - Only a super admin can sign in. On first start the server prints a setup code to its console; open the app and use it once to create the super admin, who takes over any existing accounts and jobs.
 - The schema is ready for tenants (tenants, tenant_members, tenant_settings, and a tenant_id on accounts, jobs, events and templates), but no screen creates them yet. A NULL tenant_id means platform level.
+- Drive → MEGA: MEGA cannot continue an upload after a server restart, so a file that was under way starts again (finished files stay). MEGA gives no checksum, so originals in Drive are never deleted. Google Docs, Sheets, Slides and shortcuts are skipped: they are not files.
 - Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none).
 - Folders keep the date MEGA shows for them, which is when the folder was added to MEGA: MEGA stores no other folder date. Dates are set after the last file of a job. Running a transfer again also corrects folders copied earlier.
 - The folder tree is recreated inside the chosen folder, empty folders included. Same-named folders in one place are merged.

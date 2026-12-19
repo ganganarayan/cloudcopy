@@ -1,4 +1,5 @@
 import type { CloudObject, CloudProvider } from '@cloudcopy/provider-sdk';
+import { withRetry } from './retry.js';
 
 export interface ScannedFile {
   sourceNodeId: string;
@@ -10,6 +11,8 @@ export interface ScannedFile {
   sizeBytes: number;
   /** Epoch ms of last modification, when the provider reports it. */
   modified?: number;
+  /** Why the source cannot hand this one over as a file. */
+  unavailable?: string;
 }
 
 export interface ScanResult {
@@ -55,7 +58,12 @@ export async function scanSelection(
     if (!seen || seen.modified < modified) folderDates.set(key, { dirs, modified });
   };
 
+  /** A folder and something inside it may both be selected: each file is copied once. */
+  const seenFiles = new Set<string>();
+
   const add = (f: CloudObject, dirs: string[]) => {
+    if (seenFiles.has(f.id)) return;
+    seenFiles.add(f.id);
     const name = nameOf(f);
     files.push({
       sourceNodeId: f.id,
@@ -64,12 +72,16 @@ export async function scanSelection(
       dirs,
       sizeBytes: f.size,
       modified: f.modified?.getTime(),
+      unavailable: f.unavailable,
     });
   };
 
   async function walkFolder(folderId: string, dirs: string[], modified?: Date): Promise<void> {
     addFolder(dirs, modified);
-    const [children, folders] = await Promise.all([provider.listFiles(folderId), provider.listFolders(folderId)]);
+    const [children, folders] = await Promise.all([
+      withRetry(() => provider.listFiles(folderId)),
+      withRetry(() => provider.listFolders(folderId)),
+    ]);
     for (const f of children) add(f, dirs);
     if (children.length === 0 && folders.length === 0) emptyDirs.push(dirs);
     if (recurse) {
@@ -77,13 +89,15 @@ export async function scanSelection(
     }
   }
 
-  for (const entry of selection) {
+  // Folders first, so a file that is also selected on its own keeps its place in the tree.
+  const ordered = [...selection].sort((a, b) => Number(b.isFolder) - Number(a.isFolder));
+  for (const entry of ordered) {
     if (entry.isFolder) {
-      const meta = await provider.getMetadata(entry.nodeId).catch(() => null);
+      const meta = await withRetry(() => provider.getMetadata(entry.nodeId)).catch(() => null);
       const name = meta?.name || entry.path.split('/').filter(Boolean).pop();
       await walkFolder(entry.nodeId, name ? [name] : [], meta?.modified);
     } else {
-      add(await provider.getMetadata(entry.nodeId), []);
+      add(await withRetry(() => provider.getMetadata(entry.nodeId)), []);
     }
   }
   return { files, emptyDirs, folders: [...folderDates.values()] };

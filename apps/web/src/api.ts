@@ -11,13 +11,22 @@ export interface Account {
 export interface Entry {
   id: string;
   name: string;
+  /** Unknown for Google Drive folders. */
   size?: number;
   isFolder: boolean;
+  hasSubfolders?: boolean;
+  /** Why it cannot be copied as a file. */
+  unavailable?: string;
 }
+
+export const PROVIDER_NAMES: Record<string, string> = { mega: 'MEGA', gdrive: 'Google Drive' };
 
 export interface Job {
   id: string;
   name: string;
+  sourceAccountId: string;
+  destAccountId: string;
+  destFolderPath: string | null;
   state: string;
   mode: string;
   totalFiles: number;
@@ -28,7 +37,12 @@ export interface Job {
   skippedFiles: number;
   /** Files that already exist and wait for the user's choice. */
   conflicts: number;
+  /** Right now: bytes per second and files on their way. */
+  speedBps: number;
+  activeFiles: number;
   createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
   error: string | null;
 }
 
@@ -71,6 +85,8 @@ export interface JobFile {
   attempt: number;
   verified: boolean | null;
   error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
 }
 
 export interface User {
@@ -167,19 +183,22 @@ export const api = {
     }).then((r) => json<{ account: Account }>(r)),
   driveConnectUrl: () => fetch(`${base}/accounts/gdrive/connect`).then((r) => json<{ url: string }>(r)).then((d) => d.url),
   deleteAccount: (id: string) => fetch(`${base}/accounts/${id}`, { method: 'DELETE' }).then((r) => json(r)),
-  browse: (accountId: string, parentId?: string) =>
-    fetch(`${base}/accounts/${accountId}/browse${parentId ? `?parentId=${encodeURIComponent(parentId)}` : ''}`).then((r) =>
-      json<{ folders: Entry[]; files: Entry[] }>(r),
-    ),
+  browse: (accountId: string, parentId?: string, fresh = false) => {
+    const q = new URLSearchParams({ ...(parentId ? { parentId } : {}), ...(fresh ? { fresh: '1' } : {}) });
+    return fetch(`${base}/accounts/${accountId}/browse?${q}`).then((r) => json<{ folders: Entry[]; files: Entry[] }>(r));
+  },
   searchFolders: (accountId: string, q: string) =>
     fetch(`${base}/accounts/${accountId}/search?q=${encodeURIComponent(q)}`)
       .then((r) => json<{ folders: Entry[] }>(r))
       .then((d) => d.folders),
-  getMeta: (accountId: string, fileId: string) =>
-    fetch(`${base}/accounts/${accountId}/meta?fileId=${encodeURIComponent(fileId)}`).then((r) =>
-      json<{ id: string; name: string; isFolder: boolean }>(r),
-    ),
-  listJobs: () => fetch(`${base}/jobs`).then((r) => json<{ jobs: Job[] }>(r)).then((d) => d.jobs),
+  /** The folders from the top of the account down to this one. */
+  folderPath: (accountId: string, folderId: string) =>
+    fetch(`${base}/accounts/${accountId}/path?folderId=${encodeURIComponent(folderId)}`)
+      .then((r) => json<{ path: { id: string; name: string }[] }>(r))
+      .then((d) => d.path),
+  /** Newest first, 100 at a time. */
+  listJobs: (offset = 0) =>
+    fetch(`${base}/jobs?offset=${offset}`).then((r) => json<{ jobs: Job[] }>(r)).then((d) => d.jobs),
   createJob: (input: {
     name: string;
     sourceAccountId: string;
@@ -213,6 +232,29 @@ export function formatBytes(n: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
   return `${(n / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+const inIndia = (n: number, digits: number) => n.toLocaleString('en-IN', { maximumFractionDigits: digits });
+
+/** The same amount in KB, MB, GB and TB. */
+export function allUnits(bytes: number): string {
+  return [`${inIndia(bytes / 1024, 0)} KB`, `${inIndia(bytes / 1024 ** 2, 1)} MB`, `${inIndia(bytes / 1024 ** 3, 2)} GB`, `${inIndia(bytes / 1024 ** 4, 4)} TB`].join(' · ');
+}
+
+/** The speed in the unit that fits, and the same speed in the other one. */
+export function formatSpeed(bps: number): [main: string, other: string] {
+  const kb = `${inIndia(bps / 1024, 0)} KBps`;
+  const mb = `${inIndia(bps / 1024 ** 2, 2)} MBps`;
+  return bps >= 1024 ** 2 ? [mb, kb] : [kb, mb];
+}
+
+export function formatDuration(seconds: number): string {
+  const s = Math.round(seconds);
+  const [d, h, m] = [Math.floor(s / 86400), Math.floor((s % 86400) / 3600), Math.floor((s % 3600) / 60)];
+  if (d > 0) return `${d} d ${h} h`;
+  if (h > 0) return `${h} h ${m} min`;
+  if (m > 0) return `${m} min ${s % 60} s`;
+  return `${s} s`;
 }
 
 /** Connect to the live progress WebSocket. */

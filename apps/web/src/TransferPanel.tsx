@@ -1,0 +1,188 @@
+import { useEffect, useState } from 'react';
+import { api, formatBytes, PROVIDER_NAMES, type Account, type TransferOptions } from './api.js';
+import { FolderPane, type Selected, type Target } from './FolderPane.js';
+import { TransferOptionsPanel } from './TransferOptions.js';
+
+type Side = 'left' | 'right';
+const SIDES: Side[] = ['left', 'right'];
+const other = (s: Side): Side => (s === 'left' ? 'right' : 'left');
+const PROVIDER: Record<Side, string> = { left: 'mega', right: 'gdrive' };
+
+interface Props {
+  accounts: Account[];
+  options: TransferOptions;
+  onOptions: (o: TransferOptions) => void;
+  onStarted: () => void;
+  onError: (message: string) => void;
+}
+
+/** MEGA on the left, Google Drive on the right. Files go either way: by drag and drop, or with the button. */
+export function TransferPanel({ accounts, options, onOptions, onStarted, onError }: Props) {
+  const [accountId, setAccountId] = useState<Record<Side, string>>({ left: '', right: '' });
+  const [selected, setSelected] = useState<Record<Side, Map<string, Selected>>>({ left: new Map(), right: new Map() });
+  const [folder, setFolder] = useState<Record<Side, Target | null>>({ left: null, right: null });
+  const [from, setFrom] = useState<Side>('left');
+  const [drag, setDrag] = useState<{ side: Side; items: Selected[] } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const choices = (s: Side) => accounts.filter((a) => a.providerId === PROVIDER[s]);
+  const account = (s: Side) => accounts.find((a) => a.id === accountId[s]);
+
+  // Show the first account of each side at once, so there is something to browse.
+  useEffect(() => {
+    setAccountId((now) => {
+      const pick = (s: Side) => (accounts.some((a) => a.id === now[s]) ? now[s] : (choices(s)[0]?.id ?? ''));
+      const next = { left: pick('left'), right: pick('right') };
+      return next.left === now.left && next.right === now.right ? now : next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accounts]);
+
+  const select = (s: Side, items: Map<string, Selected>) => {
+    setSelected((all) => ({ ...all, [s]: items }));
+    if (items.size > 0) setFrom(s);
+  };
+
+  // MEGA gives no checksum to prove a copy is right, so originals in Drive are never deleted.
+  const canMove = (s: Side) => s === 'left';
+  const moving = canMove(from) && options.operation === 'move';
+
+  const start = async (source: Side, items: Selected[], target: Target | null) => {
+    const src = account(source);
+    const dst = account(other(source));
+    if (!src || !dst || !target || items.length === 0 || busy) return;
+    const operation = canMove(source) ? options.operation : 'copy';
+    if (
+      operation === 'move' &&
+      !window.confirm(
+        `Move deletes each original from ${PROVIDER_NAMES[src.providerId]} once its copy has been checked.\n\nThis cannot be undone. Continue?`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const more = items.length > 1 ? ` and ${items.length - 1} more` : '';
+      await api.createJob({
+        name: `${items[0]!.name}${more}`,
+        sourceAccountId: src.id,
+        destAccountId: dst.id,
+        sourceSelection: items.map(({ nodeId, path, isFolder }) => ({ nodeId, path, isFolder })),
+        destFolderId: target.id,
+        destFolderPath: target.path,
+        options: { ...options, operation },
+      });
+      setSelected((all) => ({ ...all, [source]: new Map() }));
+      onStarted();
+    } catch (e) {
+      onError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const chosen = [...selected[from].values()];
+  const known = chosen.reduce((a, i) => a + (i.size ?? 0), 0);
+  const unknown = chosen.some((i) => i.size === undefined);
+  const size = unknown ? `${known > 0 ? `${formatBytes(known)} plus ` : ''}folders whose size Google does not tell` : formatBytes(known);
+  const to = other(from);
+  const name = (s: Side) => PROVIDER_NAMES[PROVIDER[s]];
+
+  const pane = (s: Side) => {
+    const a = account(s);
+    return (
+      <div className="space-y-2 min-w-0">
+        <select
+          aria-label={`${name(s)} account`}
+          className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
+          value={accountId[s]}
+          onChange={(e) => {
+            setAccountId((now) => ({ ...now, [s]: e.target.value }));
+            select(s, new Map());
+          }}
+        >
+          <option value="">Select a {name(s)} account…</option>
+          {choices(s).map((c) => (
+            <option key={c.id} value={c.id}>
+              {name(s)}: {c.label}
+            </option>
+          ))}
+        </select>
+        <div className="h-[28rem]">
+          {a ? (
+            <FolderPane
+              key={a.id}
+              account={a}
+              selected={selected[s]}
+              onSelect={(items) => select(s, items)}
+              onFolder={(t) => setFolder((f) => ({ ...f, [s]: t }))}
+              onDragItems={(items) => setDrag(items && { side: s, items })}
+              canDrop={drag !== null && drag.side !== s}
+              onDropInto={(target) => {
+                if (drag) void start(drag.side, drag.items, target);
+                setDrag(null);
+              }}
+            />
+          ) : (
+            <div className="h-full border border-dashed border-slate-700 rounded-lg flex items-center justify-center text-slate-400 text-sm">
+              Connect a {name(s)} account above to browse it
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+        {pane('left')}
+        <div className="flex md:flex-col items-center justify-center gap-3">
+          <div className="flex gap-2" role="group" aria-label="Direction">
+            {SIDES.map((s) => (
+              <button
+                key={s}
+                aria-pressed={from === s}
+                aria-label={`From ${name(s)} to ${name(other(s))}`}
+                title={`From ${name(s)} to ${name(other(s))}`}
+                className={`w-11 h-11 rounded-lg border text-xl ${
+                  from === s ? 'bg-sky-600 border-sky-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
+                }`}
+                onClick={() => setFrom(s)}
+              >
+                {s === 'left' ? '→' : '←'}
+              </button>
+            ))}
+          </div>
+          <button
+            className={`px-5 py-2.5 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed font-medium ${
+              moving ? 'bg-orange-600 hover:bg-orange-500' : 'bg-sky-600 hover:bg-sky-500'
+            }`}
+            disabled={chosen.length === 0 || !account(to) || !folder[to] || busy}
+            onClick={() => void start(from, chosen, folder[to])}
+          >
+            {busy ? 'Starting…' : moving ? 'Move' : 'Transfer'}
+          </button>
+        </div>
+        {pane('right')}
+      </div>
+
+      <p className="mt-3 text-sm text-slate-300" aria-live="polite">
+        {chosen.length === 0 ? (
+          <>Tick files or folders and press Transfer, or drag them to the other side.</>
+        ) : (
+          <>
+            <span className="font-medium">
+              {chosen.length === 1 ? '1 item' : `${chosen.length} items`}, {size}
+            </span>{' '}
+            from {name(from)} into <span className="font-medium">{folder[to]?.path ?? `${name(to)} (choose an account)`}</span>
+          </>
+        )}
+      </p>
+
+      <div className="mt-5">
+        <TransferOptionsPanel value={options} onChange={onOptions} from={name(from)} to={name(to)} canMove={canMove(from)} />
+      </div>
+    </>
+  );
+}

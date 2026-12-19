@@ -74,7 +74,12 @@ export interface CloudProvider {
    * folders that aren't under the browsable root (e.g. Google Drive "Computers").
    */
   searchFolders?(query: string): Promise<CloudObject[]>;
+  /** The id 'root' stands for the top folder of the account. */
   getMetadata(id: string): Promise<CloudObject>;
+  /** Which of these folders have folders inside, for the + in the folder tree. */
+  withSubfolders?(ids: string[]): Promise<Set<string>>;
+  /** Bytes in a folder and everything below it, only where that is known at once. */
+  folderSize?(id: string): number;
 
   /** Ranged decrypted/plain download stream. Range required when capabilities.rangeDownload. */
   downloadStream(id: string, range?: ByteRange): Promise<Readable>;
