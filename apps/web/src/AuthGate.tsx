@@ -87,6 +87,12 @@ function AuthForm({ setup, onDone }: { setup: boolean; onDone: (user: User) => v
         <button className="w-full py-2 rounded-lg bg-sky-600 hover:bg-sky-500 font-medium disabled:opacity-40" disabled={busy}>
           {busy ? 'Please wait…' : setup ? 'Create super admin' : 'Sign in'}
         </button>
+        <p className="text-sm text-slate-400">
+          Cloud Copy copies files from MEGA to Google Drive.{' '}
+          <a className="underline hover:text-slate-200" href="/privacy.html">
+            Privacy policy
+          </a>
+        </p>
       </form>
     </div>
   );
