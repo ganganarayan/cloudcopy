@@ -312,6 +312,70 @@ describe('transfer engine (fake providers)', () => {
   });
 });
 
+describe('original folder dates', () => {
+  const D = (n: number) => new Date(Date.UTC(2015, n, 2, 3, 4, 5));
+  function dated(): FakeSourceProvider {
+    const s = new FakeSourceProvider();
+    s.addFolder('root', 'Root', '', D(1));
+    s.addFolder('A', 'A', 'root', D(2));
+    s.addFolder('deep', 'deep', 'A', D(3));
+    s.addFolder('empty', 'Empty', 'root', D(4));
+    s.addFolder('undated', 'Undated', 'root');
+    s.addFile('f1', 1000, 1, D(5));
+    s.place('f1', 'deep');
+    s.addFile('f2', 1000, 2, D(6));
+    s.place('f2', 'undated');
+    return s;
+  }
+  const expectDates = async (dest: FakeDestProvider) => {
+    const wanted = { Root: D(1), A: D(2), deep: D(3), Empty: D(4) };
+    await poll(
+      async () => Object.entries(wanted).every(([name, d]) => dest.folderDate(name) === d.toISOString()),
+      Boolean,
+    );
+  };
+  const create = (engine: TransferEngine) =>
+    engine.createJob({
+      userId, name: 'dates', sourceAccountId, destAccountId,
+      sourceSelection: [{ nodeId: 'root', path: 'Root', isFolder: true }], destFolderId: 'D',
+    });
+
+  it('keeps the date of every folder, also on a second run that copies nothing', async () => {
+    const dest = new FakeDestProvider();
+    const engine = makeEngine(dated(), dest);
+    await engine.start();
+    try {
+      await create(engine);
+      await expectDates(dest);
+      for (const f of dest.folders.values()) f.modified = new Date();
+      await create(engine);
+      await expectDates(dest);
+      expect(dest.folders.size).toBe(5);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('finishes the job when dates cannot be set, and sets them at the next start', async () => {
+    const dest = new FakeDestProvider();
+    dest.failFolderDates = true;
+    const source = dated();
+    const first = makeEngine(source, dest);
+    await first.start();
+    const id = await create(first);
+    await poll(() => jobState(id), (s) => s === 'completed');
+    await first.stop();
+    dest.failFolderDates = false;
+    const second = makeEngine(source, dest);
+    await second.start();
+    try {
+      await expectDates(dest);
+    } finally {
+      await second.stop();
+    }
+  });
+});
+
 describe('folder tree and large jobs', () => {
   async function run(source: FakeSourceProvider, dest: FakeDestProvider, options: Record<string, unknown> = {}, nodeId = 'root') {
     const engine = makeEngine(source, dest);

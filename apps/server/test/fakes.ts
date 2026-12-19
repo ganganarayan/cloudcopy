@@ -46,11 +46,11 @@ export class FakeSourceProvider implements CloudProvider {
   readonly deleted: string[] = [];
   private files = new Map<string, { size: number; seed: number; name: string; modified?: Date }>();
 
-  private folders = new Map<string, { name: string; parent: string }>();
+  private folders = new Map<string, { name: string; parent: string; modified?: Date }>();
   private parentOf = new Map<string, string>();
 
-  addFolder(id: string, name: string, parent = ''): void {
-    this.folders.set(id, { name, parent });
+  addFolder(id: string, name: string, parent = '', modified?: Date): void {
+    this.folders.set(id, { name, parent, modified });
   }
   /** Put a file in a folder. Files never placed are listed under any id (flat tests). */
   place(id: string, folder: string): void {
@@ -72,7 +72,7 @@ export class FakeSourceProvider implements CloudProvider {
   }
   listFolders(parent?: string | null): Promise<CloudObject[]> {
     return Promise.resolve(
-      [...this.folders].filter(([, f]) => f.parent === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: true, size: 0 })),
+      [...this.folders].filter(([, f]) => f.parent === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: true, size: 0, modified: f.modified })),
     );
   }
   listFiles(parent?: string | null): Promise<CloudObject[]> {
@@ -82,7 +82,7 @@ export class FakeSourceProvider implements CloudProvider {
   }
   getMetadata(id: string): Promise<CloudObject> {
     const d = this.folders.get(id);
-    if (d) return Promise.resolve({ id, name: d.name, path: d.name, isFolder: true, size: 0 });
+    if (d) return Promise.resolve({ id, name: d.name, path: d.name, isFolder: true, size: 0, modified: d.modified });
     const f = this.files.get(id);
     if (!f) return Promise.reject(new ProviderError('not_found', id));
     return Promise.resolve({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified });
@@ -181,7 +181,15 @@ export class FakeDestProvider implements CloudProvider {
   refresh(s: AuthState): Promise<AuthState> {
     return Promise.resolve(s);
   }
-  folders = new Map<string, { name: string; parentId: string }>();
+  folders = new Map<string, { name: string; parentId: string; modified?: Date }>();
+  failFolderDates = false;
+  private touch(folderId: string): void {
+    const f = this.folders.get(folderId);
+    if (f) f.modified = new Date(); // worst case: every addition changes the folder's date
+  }
+  folderDate(name: string): string | undefined {
+    return [...this.folders.values()].find((f) => f.name === name)?.modified?.toISOString();
+  }
   readonly trashed: string[] = [];
   rootGone = false;
   private folderSeq = 0;
@@ -245,6 +253,7 @@ export class FakeDestProvider implements CloudProvider {
     u.received = Buffer.concat([u.received, buf]);
     if (u.received.length >= totalSize) {
       u.done = true;
+      this.touch(u.parentId);
       if (this.corrupt > 0) {
         this.corrupt--;
         u.received = Buffer.from(u.received);
@@ -290,6 +299,12 @@ export class FakeDestProvider implements CloudProvider {
     return Promise.resolve();
   }
   setModified(id: string, modified: Date): Promise<void> {
+    const folder = this.folders.get(id);
+    if (folder) {
+      if (this.failFolderDates) return Promise.reject(new ProviderError('unknown', 'no'));
+      folder.modified = modified;
+      return Promise.resolve();
+    }
     const u = [...this.uploads.values()].find((x) => x.id === id);
     if (!u) return Promise.reject(new ProviderError('not_found', id));
     this.dateFixes.push(id);
@@ -304,7 +319,8 @@ export class FakeDestProvider implements CloudProvider {
   async createFolder(parentId: string | null, name: string): Promise<CloudObject> {
     await new Promise((r) => setTimeout(r, 5));
     const id = `folder-${++this.folderSeq}`;
-    this.folders.set(id, { name, parentId: parentId! });
+    this.folders.set(id, { name, parentId: parentId!, modified: new Date() });
+    this.touch(parentId!);
     if (this.failCreateFolder-- > 0) throw new ProviderError('server', 'reply lost', { retryAfterMs: 1 });
     return { id, name, path: name, isFolder: true, size: 0 };
   }

@@ -63,7 +63,8 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 
 - Only a super admin can sign in. On first start the server prints a setup code to its console; open the app and use it once to create the super admin, who takes over any existing accounts and jobs.
 - The schema is ready for tenants (tenants, tenant_members, tenant_settings, and a tenant_id on accounts, jobs, events and templates), but no screen creates them yet. A NULL tenant_id means platform level.
-- Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none). Folders do not.
+- Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none).
+- Folders keep the date MEGA shows for them, which is when the folder was added to MEGA: MEGA stores no other folder date. Dates are set after the last file of a job. Running a transfer again also corrects folders copied earlier.
 - The folder tree is recreated inside the chosen folder, empty folders included. Same-named folders in one place are merged.
 - Overwrite moves the old Drive file to the trash, and only after the new one has arrived.
 - Chunk prefetch is sequential (correct + resumable); parallel MEGA prefetch is a throughput optimization for later.

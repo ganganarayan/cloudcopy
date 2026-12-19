@@ -406,6 +406,23 @@ export const jobFiles = pgTable(
   ],
 );
 
+/** Source folders of a job, so their original dates can be set once all files are in. */
+export const jobFolders = pgTable(
+  'job_folders',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    jobId: uuid('job_id')
+      .notNull()
+      .references(() => jobs.id, { onDelete: 'cascade' }),
+    /** Folder names below the job's destination folder. */
+    dirs: jsonb('dirs').$type<string[]>().notNull(),
+    modified: timestamp('modified', { withTimezone: true }).notNull(),
+    /** When the date was set at the destination. NULL = still to do. */
+    datedAt: timestamp('dated_at', { withTimezone: true }),
+  },
+  (t) => [index('idx_jfo_job').on(t.jobId)],
+);
+
 /**
  * Lazy chunk window: rows exist only ~64 chunks ahead of committed_offset and
  * are pruned once committed. committed_offset on job_files is the authoritative

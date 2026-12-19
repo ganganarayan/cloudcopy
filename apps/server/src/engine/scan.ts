@@ -16,6 +16,13 @@ export interface ScanResult {
   files: ScannedFile[];
   /** Folders with nothing in them, so they can be recreated too. */
   emptyDirs: string[][];
+  /** Every folder in the tree that has a date, by its place in the tree. */
+  folders: ScannedFolder[];
+}
+
+export interface ScannedFolder {
+  dirs: string[];
+  modified: Date;
 }
 
 export interface SelectionEntry {
@@ -38,6 +45,15 @@ export async function scanSelection(
 ): Promise<ScanResult> {
   const files: ScannedFile[] = [];
   const emptyDirs: string[][] = [];
+  const folderDates = new Map<string, ScannedFolder>();
+
+  const addFolder = (dirs: string[], modified?: Date) => {
+    if (dirs.length === 0 || !modified) return;
+    const key = JSON.stringify(dirs);
+    const seen = folderDates.get(key);
+    // Same-named folders share one destination folder: the newest date wins.
+    if (!seen || seen.modified < modified) folderDates.set(key, { dirs, modified });
+  };
 
   const add = (f: CloudObject, dirs: string[]) => {
     const name = nameOf(f);
@@ -51,12 +67,13 @@ export async function scanSelection(
     });
   };
 
-  async function walkFolder(folderId: string, dirs: string[]): Promise<void> {
+  async function walkFolder(folderId: string, dirs: string[], modified?: Date): Promise<void> {
+    addFolder(dirs, modified);
     const [children, folders] = await Promise.all([provider.listFiles(folderId), provider.listFolders(folderId)]);
     for (const f of children) add(f, dirs);
     if (children.length === 0 && folders.length === 0) emptyDirs.push(dirs);
     if (recurse) {
-      for (const d of folders) await walkFolder(d.id, [...dirs, nameOf(d)]);
+      for (const d of folders) await walkFolder(d.id, [...dirs, nameOf(d)], d.modified);
     }
   }
 
@@ -64,10 +81,10 @@ export async function scanSelection(
     if (entry.isFolder) {
       const meta = await provider.getMetadata(entry.nodeId).catch(() => null);
       const name = meta?.name || entry.path.split('/').filter(Boolean).pop();
-      await walkFolder(entry.nodeId, name ? [name] : []);
+      await walkFolder(entry.nodeId, name ? [name] : [], meta?.modified);
     } else {
       add(await provider.getMetadata(entry.nodeId), []);
     }
   }
-  return { files, emptyDirs };
+  return { files, emptyDirs, folders: [...folderDates.values()] };
 }

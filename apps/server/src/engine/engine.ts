@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import pLimit from 'p-limit';
 import { ProviderError, type ChunkResult, type CloudObject, type CloudProvider, type UploadSession } from '@cloudcopy/provider-sdk';
 import type { JobMode, JobState } from '@cloudcopy/shared';
 import type { AppConfig } from '../config.js';
 import type { Db } from '../db/client.js';
-import { jobFiles, jobs, providerAccounts, uploadSessions } from '../db/schema.js';
+import { jobFiles, jobFolders, jobs, providerAccounts, uploadSessions } from '../db/schema.js';
 import type { LogService } from '../services/log.service.js';
 import type { EventService } from '../services/event.service.js';
 import type { Metrics } from '../observability/metrics.js';
@@ -76,6 +76,8 @@ export class TransferEngine {
   /** accountId -> last time we notified about its daily cap, to avoid spamming. */
   private capNotified = new Map<string, number>();
   private readonly folders = new DestFolders();
+  /** jobId -> folder dating in progress. */
+  private readonly dating = new Map<string, Promise<void>>();
   // Outage handling: no new file is started before holdUntil; any chunk that gets through clears it.
   private holdUntil = 0;
   private holds = 0;
@@ -134,6 +136,13 @@ export class TransferEngine {
       .update(jobs)
       .set({ state: 'running', updatedAt: new Date() })
       .where(inArray(jobs.state, ['retrying']));
+    // Finished jobs whose folder dates were cut short by a stop or an outage.
+    const undated = await this.db
+      .selectDistinct({ id: jobs.id })
+      .from(jobs)
+      .innerJoin(jobFolders, and(eq(jobFolders.jobId, jobs.id), isNull(jobFolders.datedAt)))
+      .where(inArray(jobs.state, ['completed', 'failed']));
+    for (const { id } of undated) void this.dateFolders(id);
   }
 
   // ── job lifecycle ──────────────────────────────────────────────────────────
@@ -172,7 +181,7 @@ export class TransferEngine {
     this.publishJobState(jobId, 'scanning');
 
     const source = await withRetry(() => this.connectAccount(job.sourceAccountId));
-    const { files: scanned, emptyDirs } = await scanSelection(source, job.sourceSelection as SelectionEntry[], opts.recurse);
+    const { files: scanned, emptyDirs, folders } = await scanSelection(source, job.sourceSelection as SelectionEntry[], opts.recurse);
 
     await this.setJobState(jobId, 'planning');
 
@@ -232,6 +241,9 @@ export class TransferEngine {
           })),
         );
       }
+      for (let i = 0; i < folders.length; i += INSERT_BATCH) {
+        await tx.insert(jobFolders).values(folders.slice(i, i + INSERT_BATCH).map((f) => ({ jobId, ...f })));
+      }
       await tx
         .update(jobs)
         .set({
@@ -252,7 +264,62 @@ export class TransferEngine {
     if (survivors.length === 0) {
       // Nothing to transfer (all filtered/skipped) — close the job out immediately.
       await this.maybeFinishJob(jobId, job.userId);
+    } else if (emptyDirs.length > 0) {
+      // The files may have finished first, before the last empty folder was there to be dated.
+      const now = await this.getJob(jobId);
+      if (now?.state === 'completed' || now?.state === 'failed') await this.dateFolders(jobId, true);
     }
+  }
+
+  /**
+   * Give the destination folders the dates of their source folders. Runs after the last
+   * file, because adding files can change a folder's date. Runs for one job never overlap.
+   * Failures are logged, never fail the job, and are tried again at the next start.
+   */
+  private dateFolders(jobId: string, again = false): Promise<void> {
+    const run = (this.dating.get(jobId) ?? Promise.resolve())
+      .then(() => this.setFolderDates(jobId, again))
+      .catch((err: unknown) => {
+        this.log.warn('engine', 'folder dates could not be set', { err: (err as Error).message }, { jobId });
+      })
+      .finally(() => {
+        if (this.dating.get(jobId) === run) this.dating.delete(jobId);
+      });
+    this.dating.set(jobId, run);
+    return run;
+  }
+
+  private async setFolderDates(jobId: string, again: boolean): Promise<void> {
+    if (again) await this.db.update(jobFolders).set({ datedAt: null }).where(eq(jobFolders.jobId, jobId));
+    const todo = await this.db
+      .select()
+      .from(jobFolders)
+      .where(and(eq(jobFolders.jobId, jobId), isNull(jobFolders.datedAt)));
+    const job = todo.length > 0 ? await this.getJob(jobId) : null;
+    if (!job) return;
+    const dest = await withRetry(() => this.connectAccount(job.destAccountId));
+    if (!dest.setModified) return;
+    const limit = pLimit(4);
+    await Promise.all(
+      todo.map((f) =>
+        limit(async () => {
+          if (!this.running) return; // picked up at the next start
+          try {
+            // Missing when all its files were filtered out: then there is nothing to date.
+            const id = await this.folders.find(dest, job.destAccountId, job.destFolderId, f.dirs);
+            if (id) await withRetry(() => dest.setModified!(id, f.modified));
+            await this.db.update(jobFolders).set({ datedAt: new Date() }).where(eq(jobFolders.id, f.id));
+          } catch (err) {
+            this.log.warn(
+              'engine',
+              'original folder date could not be set',
+              { path: f.dirs.join('/'), wanted: f.modified.toISOString(), err: (err as Error).message },
+              { jobId },
+            );
+          }
+        }),
+      ),
+    );
   }
 
   /** Folders without files are part of the tree too. A failure is logged and never fails the job. */
@@ -305,6 +372,8 @@ export class TransferEngine {
       .update(jobFiles)
       .set({ state: 'pending', attempt: 0, error: null, updatedAt: new Date() })
       .where(and(eq(jobFiles.jobId, jobId), eq(jobFiles.state, 'failed')));
+    // More files will arrive, so the folders need their dates again afterwards.
+    await this.db.update(jobFolders).set({ datedAt: null }).where(eq(jobFolders.jobId, jobId));
     await this.db
       .update(jobs)
       .set({ state: 'running', failedFiles: 0, error: null, updatedAt: new Date() })
@@ -905,6 +974,7 @@ export class TransferEngine {
     await this.db.update(jobs).set({ state: finalState, finishedAt: new Date(), updatedAt: new Date() }).where(eq(jobs.id, jobId));
     this.publishJobState(jobId, finalState);
     await this.events.append(finalState === 'completed' ? 'JobCompleted' : 'JobFailed', { jobId }, userId);
+    void this.dateFolders(jobId);
   }
 
   // ── helpers ──────────────────────────────────────────────────────────────────
