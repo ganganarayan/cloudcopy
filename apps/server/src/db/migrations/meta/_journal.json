@@ -15,6 +15,13 @@
       "when": 1783472877174,
       "tag": "0001_open_victor_mancha",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797671618993,
+      "tag": "0002_keep_folders",
+      "breakpoints": true
     }
   ]
 }

@@ -265,6 +265,12 @@ export const jobFiles = pgTable(
     sourceNodeId: text('source_node_id').notNull(),
     sourcePath: text('source_path').notNull(),
     destParentId: text('dest_parent_id'),
+    /** Folder names below dest_parent_id, e.g. ["Photos","2019"]. NULL on jobs planned before folders were kept. */
+    destDirs: jsonb('dest_dirs').$type<string[]>(),
+    /** Name at the destination. NULL on older jobs: the source name is used. */
+    destName: text('dest_name'),
+    /** Ids of existing destination files to move to trash once this one has arrived (overwrite). */
+    replaces: jsonb('replaces').$type<string[]>(),
     destFileId: text('dest_file_id'),
     sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
     /** Frozen at file start; multiple of 256 KiB for Drive. */

@@ -63,6 +63,7 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 
 - Single-user (no login wall); every request is the local owner.
 - Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none). Folders do not.
-- Folder structure at the destination is flattened (files land in the chosen folder); nested re-creation is a follow-up.
+- The folder tree is recreated inside the chosen folder, empty folders included. Same-named folders in one place are merged.
+- Overwrite moves the old Drive file to the trash, and only after the new one has arrived.
 - Chunk prefetch is sequential (correct + resumable); parallel MEGA prefetch is a throughput optimization for later.
 - MEGA free-tier transfer quotas and Drive's 750 GB/day cap apply — large transfers back off and retry.

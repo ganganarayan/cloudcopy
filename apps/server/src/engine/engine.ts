@@ -14,11 +14,14 @@ import { ProviderRegistry, type AccountRow, type IProviderRegistry } from '../pr
 import type { ProgressBus } from '../realtime/bus.js';
 import { withRetry } from './retry.js';
 import { scanSelection, type ScannedFile, type SelectionEntry } from './scan.js';
-import { parseTransferOptions, type ConflictPolicy, type TransferOptions } from './options.js';
-import { basename, filterReason, uniqueName } from './filter.js';
+import { parseTransferOptions, type TransferOptions } from './options.js';
+import { basename, filterReason } from './filter.js';
+import { planFolder, type PlannedFile } from './conflicts.js';
+import { DestFolders } from './folders.js';
 
 const MAX_FILE_ATTEMPTS = 5;
 const POLL_INTERVAL_MS = 2000;
+const INSERT_BATCH = 1000;
 
 export interface CreateJobInput {
   userId: string;
@@ -66,6 +69,7 @@ export class TransferEngine {
   private pausedJobs = new Set<string>();
   /** accountId -> last time we notified about its daily cap, to avoid spamming. */
   private capNotified = new Map<string, number>();
+  private readonly folders = new DestFolders();
 
   constructor(
     private readonly config: AppConfig,
@@ -157,92 +161,103 @@ export class TransferEngine {
     this.publishJobState(jobId, 'scanning');
 
     const source = await this.connectAccount(job.sourceAccountId);
-    const scanned = await scanSelection(source, job.sourceSelection as SelectionEntry[], opts.recurse);
+    const { files: scanned, emptyDirs } = await scanSelection(source, job.sourceSelection as SelectionEntry[], opts.recurse);
 
     await this.setJobState(jobId, 'planning');
 
-    // 1) selective-transfer filters (type / size / name / date)
-    const toTransfer: ScannedFile[] = [];
-    const skipped: { f: ScannedFile; reason: string }[] = [];
+    // 1) selective-transfer filters (type / size / name / date), grouped by destination folder
+    const planned: PlannedFile[] = [];
+    const byFolder = new Map<string, ScannedFile[]>();
     for (const f of scanned) {
       const reason = filterReason(f, opts);
-      if (reason) skipped.push({ f, reason });
-      else toTransfer.push(f);
-    }
-
-    // 2) conflict policy for files already present in the destination folder
-    const survivors: ScannedFile[] = [];
-    if (opts.conflictPolicy === 'skip' || opts.conflictPolicy === 'skip_if_same_size') {
-      const dest = await this.connectAccount(job.destAccountId);
-      const existing = await dest.listFiles(job.destFolderId).catch(() => []);
-      const sizeByName = new Map(existing.map((e) => [e.name.toLowerCase(), e.size]));
-      for (const f of toTransfer) {
-        const name = basename(f.sourcePath).toLowerCase();
-        if (sizeByName.has(name)) {
-          if (opts.conflictPolicy === 'skip') {
-            skipped.push({ f, reason: 'already exists' });
-            continue;
-          }
-          if (sizeByName.get(name) === f.sizeBytes) {
-            skipped.push({ f, reason: 'already exists (same size)' });
-            continue;
-          }
-        }
-        survivors.push(f);
+      if (reason) {
+        planned.push({ file: f, destName: f.name, replaces: [], skipReason: reason });
+        continue;
       }
-    } else {
-      // overwrite / rename: resolved per-file at transfer time
-      survivors.push(...toTransfer);
+      const key = JSON.stringify(f.dirs);
+      const group = byFolder.get(key);
+      if (group) group.push(f);
+      else byFolder.set(key, [f]);
     }
 
-    if (survivors.length > 0) {
-      await this.db.insert(jobFiles).values(
-        survivors.map((f) => ({
-          jobId,
-          state: 'pending' as const,
-          sourceNodeId: f.sourceNodeId,
-          sourcePath: f.sourcePath,
-          destParentId: job.destFolderId,
-          sizeBytes: f.sizeBytes,
-          chunkSize: this.config.engine.chunkSize,
-        })),
-      );
-    }
-    if (skipped.length > 0) {
-      await this.db.insert(jobFiles).values(
-        skipped.map(({ f, reason }) => ({
-          jobId,
-          state: 'skipped' as const,
-          sourceNodeId: f.sourceNodeId,
-          sourcePath: f.sourcePath,
-          destParentId: job.destFolderId,
-          sizeBytes: f.sizeBytes,
-          error: reason,
-          finishedAt: new Date(),
-        })),
-      );
-    }
+    // 2) conflict policy, per folder, against what is there before this job starts.
+    // A listing that fails stops the job: guessing "nothing there" would make duplicates.
+    const dest = await this.connectAccount(job.destAccountId);
+    this.folders.forget();
+    const lookups = pLimit(8);
+    const groups = await Promise.all(
+      [...byFolder.values()].map((group) =>
+        lookups(async () => {
+          const folderId = await this.folders.find(dest, job.destAccountId, job.destFolderId, group[0]!.dirs);
+          const existing = folderId ? await withRetry(() => dest.listFiles(folderId)) : [];
+          return planFolder(group, existing, opts.conflictPolicy);
+        }),
+      ),
+    );
+    for (const group of groups) for (const p of group) planned.push(p);
 
-    const totalBytes = survivors.reduce((a, f) => a + f.sizeBytes, 0);
-    await this.db
-      .update(jobs)
-      .set({
-        totalFiles: survivors.length,
-        totalBytes,
-        skippedFiles: skipped.length,
-        state: 'running',
-        startedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(jobs.id, jobId));
+    const survivors = planned.filter((p) => !p.skipReason);
+    const skipped = planned.filter((p) => p.skipReason);
+    const totalBytes = survivors.reduce((a, p) => a + p.file.sizeBytes, 0);
+
+    // PostgreSQL takes at most 65,535 parameters per statement, so insert in batches.
+    // One transaction: the job has either all of its files or none.
+    await this.db.transaction(async (tx) => {
+      for (let i = 0; i < planned.length; i += INSERT_BATCH) {
+        await tx.insert(jobFiles).values(
+          planned.slice(i, i + INSERT_BATCH).map(({ file: f, destName, replaces, skipReason }) => ({
+            jobId,
+            state: skipReason ? ('skipped' as const) : ('pending' as const),
+            sourceNodeId: f.sourceNodeId,
+            sourcePath: f.sourcePath,
+            destParentId: job.destFolderId,
+            destDirs: f.dirs,
+            destName,
+            replaces: replaces.length > 0 ? replaces : null,
+            sizeBytes: f.sizeBytes,
+            chunkSize: skipReason ? null : this.config.engine.chunkSize,
+            error: skipReason ?? null,
+            finishedAt: skipReason ? new Date() : null,
+          })),
+        );
+      }
+      await tx
+        .update(jobs)
+        .set({
+          totalFiles: survivors.length,
+          totalBytes,
+          skippedFiles: skipped.length,
+          state: 'running',
+          startedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(jobs.id, jobId));
+    });
     await this.events.append('JobPlanned', { jobId, files: survivors.length, skipped: skipped.length, totalBytes }, job.userId);
     await this.events.append('JobStarted', { jobId }, job.userId);
     this.publishJobState(jobId, 'running');
+    if (survivors.length > 0) void this.pump();
+    await this.createEmptyFolders(jobId, dest, job.destAccountId, job.destFolderId, emptyDirs);
     if (survivors.length === 0) {
       // Nothing to transfer (all filtered/skipped) — close the job out immediately.
       await this.maybeFinishJob(jobId, job.userId);
-    } else {
-      void this.pump();
+    }
+  }
+
+  /** Folders without files are part of the tree too. A failure is logged and never fails the job. */
+  private async createEmptyFolders(
+    jobId: string,
+    dest: CloudProvider,
+    accountId: string,
+    rootId: string,
+    emptyDirs: string[][],
+  ): Promise<void> {
+    for (const dirs of emptyDirs) {
+      try {
+        await this.folders.ensure(dest, accountId, rootId, dirs);
+      } catch (err) {
+        this.log.warn('engine', 'empty folder could not be created', { path: dirs.join('/'), err: (err as Error).message }, { jobId });
+      }
     }
   }
 
@@ -370,7 +385,7 @@ export class TransferEngine {
         LIMIT 1
       )
       RETURNING id, job_id, source_node_id, source_path, dest_parent_id, size_bytes,
-                chunk_size, committed_offset, attempt
+                chunk_size, committed_offset, attempt, dest_dirs, dest_name, replaces
     `);
     const row = res.rows[0];
     if (!row) return null;
@@ -384,6 +399,9 @@ export class TransferEngine {
       chunkSize: Number(row.chunk_size ?? this.config.engine.chunkSize),
       committedOffset: Number(row.committed_offset),
       attempt: Number(row.attempt),
+      destDirs: (row.dest_dirs as string[] | null) ?? [],
+      destName: (row.dest_name as string | null) ?? null,
+      replaces: (row.replaces as string[] | null) ?? [],
     };
   }
 
@@ -407,9 +425,10 @@ export class TransferEngine {
         return null;
       });
 
-      const { session, committedOffset, doneFile } = await this.ensureSession(file, dest, opts.conflictPolicy, original);
+      const { session, committedOffset, doneFile } = await this.ensureSession(file, dest, job.destAccountId, original);
       if (doneFile) {
         await this.keepModified(file, dest, doneFile, original?.modified, signal);
+        await this.trashReplaced(file, dest, doneFile.id, signal);
         await this.completeFile(file, job.userId, doneFile.id, doneFile.checksum?.value, true);
         await this.maybeDeleteSource(opts, source, file, job.userId);
         return;
@@ -491,6 +510,7 @@ export class TransferEngine {
       const localMd5 = md5?.digest('hex');
       const verified = localMd5 && destMd5 ? localMd5 === destMd5 : true; // size already enforced by Drive
       if (destFile) await this.keepModified(file, dest, destFile, original?.modified, signal);
+      if (verified) await this.trashReplaced(file, dest, destFileId, signal);
       await this.completeFile(file, job.userId, destFileId, localMd5 ?? destMd5, verified);
       await this.maybeDeleteSource(opts, source, file, job.userId);
     } catch (err) {
@@ -594,11 +614,31 @@ export class TransferEngine {
     }
   }
 
+  /**
+   * Overwrite: only after the new file has arrived, move the old ones to the trash.
+   * The ids were fixed when the job was planned, so files of this job are never touched.
+   */
+  private async trashReplaced(file: ClaimedFile, dest: CloudProvider, newId: string, signal: AbortSignal): Promise<void> {
+    for (const id of file.replaces) {
+      if (id === newId) continue;
+      try {
+        await withRetry(() => dest.delete(id), { signal });
+      } catch (err) {
+        this.log.warn(
+          'engine',
+          'overwrite: old copy could not be moved to trash, both are kept',
+          { path: file.sourcePath, oldFileId: id, err: (err as Error).message },
+          { jobId: file.jobId, jobFileId: file.id },
+        );
+      }
+    }
+  }
+
   /** Find/probe an existing open session or create a new one. */
   private async ensureSession(
     file: ClaimedFile,
     dest: CloudProvider,
-    conflictPolicy: ConflictPolicy,
+    destAccountId: string,
     original: CloudObject | null,
   ): Promise<{ session: { sessionUri: string }; committedOffset: number; doneFile?: CloudObject }> {
     const existing = await this.db
@@ -625,20 +665,18 @@ export class TransferEngine {
     }
 
     // The source's own name: a name containing '/' would be cut short by basename().
-    let name = original?.name || basename(file.sourcePath);
-    const parentId = file.destParentId ?? 'root';
-    // Resolve the destination name per the conflict policy at upload time.
-    if (conflictPolicy === 'overwrite' || conflictPolicy === 'rename') {
-      const existing = await dest.listFiles(parentId).catch(() => []);
-      if (conflictPolicy === 'overwrite') {
-        for (const e of existing) {
-          if (e.name.toLowerCase() === name.toLowerCase()) await dest.delete(e.id).catch(() => {});
-        }
-      } else {
-        name = uniqueName(name, new Set(existing.map((e) => e.name.toLowerCase())));
-      }
-    }
-    const session = await dest.createUpload({ name, parentId, size: file.sizeBytes, modified: original?.modified });
+    const name = file.destName ?? (original?.name || basename(file.sourcePath));
+    const rootId = file.destParentId ?? 'root';
+    const open = async () => {
+      const parentId = await this.folders.ensure(dest, destAccountId, rootId, file.destDirs);
+      return dest.createUpload({ name, parentId, size: file.sizeBytes, modified: original?.modified });
+    };
+    const session = await open().catch((err: unknown) => {
+      // The folder was removed while the job ran: look again and recreate it once.
+      if (!(err instanceof ProviderError) || err.code !== 'not_found') throw err;
+      this.folders.forget();
+      return open();
+    });
     await this.db.insert(uploadSessions).values({
       jobFileId: file.id,
       providerId: dest.id,
@@ -774,4 +812,7 @@ interface ClaimedFile {
   chunkSize: number;
   committedOffset: number;
   attempt: number;
+  destDirs: string[];
+  destName: string | null;
+  replaces: string[];
 }

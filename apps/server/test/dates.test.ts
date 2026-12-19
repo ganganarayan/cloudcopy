@@ -64,7 +64,7 @@ describe('Drive modifiedTime', () => {
   function setup() {
     const calls: { url: string; method?: string; body: unknown }[] = [];
     vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-      calls.push({ url, method: init.method, body: JSON.parse(String(init.body)) });
+      calls.push({ url, method: init.method, body: init.body ? JSON.parse(String(init.body)) : undefined });
       return Promise.resolve(new Response('{}', { status: 200, headers: { location: 'https://upload.example/s' } }));
     });
     const p = new GDriveProvider({ clientId: 'a', clientSecret: 'b', redirectUri: 'c' });
@@ -79,6 +79,14 @@ describe('Drive modifiedTime', () => {
     await p.createUpload({ name: 'y.txt', parentId: 'f', size: 3 });
     expect(calls[0]!.body).toEqual({ name: 'x.txt', parents: ['f'], modifiedTime: '2019-03-04T05:06:07.000Z' });
     expect(calls[1]!.body).toEqual({ name: 'y.txt', parents: ['f'] });
+  });
+
+  it('lists files without folders, and deletes to the trash', async () => {
+    const { p, calls } = setup();
+    await p.listFiles('f');
+    await p.delete('id1');
+    expect(new URL(calls[0]!.url).searchParams.get('q')).toContain("mimeType != 'application/vnd.google-apps.folder'");
+    expect(calls[1]).toMatchObject({ method: 'PATCH', body: { trashed: true } });
   });
 
   it('setModified changes nothing but the date', async () => {

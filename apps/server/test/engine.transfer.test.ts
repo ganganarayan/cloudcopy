@@ -311,3 +311,126 @@ describe('transfer engine (fake providers)', () => {
     }
   });
 });
+
+describe('folder tree and large jobs', () => {
+  async function run(source: FakeSourceProvider, dest: FakeDestProvider, options: Record<string, unknown> = {}, nodeId = 'root') {
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      const jobId = await engine.createJob({
+        userId,
+        name: 'tree',
+        sourceAccountId,
+        destAccountId,
+        sourceSelection: [{ nodeId, path: 'Root', isFolder: true }],
+        destFolderId: 'D',
+        options,
+      });
+      await poll(() => jobState(jobId), (s) => s === 'completed' || s === 'failed', 60_000);
+      const [job] = await handle.db.select().from(jobs).where(eq(jobs.id, jobId));
+      return job!;
+    } finally {
+      await engine.stop();
+    }
+  }
+
+  /** Root/{a.txt, A/{same.txt, deep/same.txt}, B/same.txt, "x/y"/1.txt, Empty/} */
+  function tree(): FakeSourceProvider {
+    const s = new FakeSourceProvider();
+    s.addFolder('root', 'Root');
+    s.addFolder('A', 'A', 'root');
+    s.addFolder('deep', 'deep', 'A');
+    s.addFolder('B', 'B', 'root');
+    s.addFolder('slash', 'x/y', 'root');
+    s.addFolder('empty', 'Empty', 'root');
+    const put = (id: string, folder: string, name: string, size: number) => {
+      s.addFile(id, size, 1, undefined, name);
+      s.place(id, folder);
+    };
+    put('t1', 'root', 'a.txt', 10);
+    put('t2', 'A', 'same.txt', 20);
+    put('t3', 'deep', 'same.txt', 30);
+    put('t4', 'B', 'same.txt', 40);
+    put('t5', 'slash', '1.txt', 50);
+    return s;
+  }
+  const TREE = ['Root/A/deep/same.txt', 'Root/A/same.txt', 'Root/B/same.txt', 'Root/a.txt', 'Root/x/y/1.txt'];
+  const folderNames = (d: FakeDestProvider) => [...d.folders.values()].map((f) => f.name).sort();
+
+  it('recreates the tree with each folder made once, also when a reply is lost', async () => {
+    const dest = new FakeDestProvider();
+    dest.failCreateFolder = 2;
+    expect((await run(tree(), dest)).state).toBe('completed');
+    expect(dest.tree('D')).toEqual([...TREE].sort());
+    expect(folderNames(dest)).toEqual(['A', 'B', 'Empty', 'Root', 'deep', 'x/y']);
+  });
+
+  it('a second run reuses the folders and skips only what is there', async () => {
+    const dest = new FakeDestProvider();
+    await run(tree(), dest);
+    const source = tree();
+    source.addFile('t6', 60, 1, undefined, 'a.txt'); // same name as Root/a.txt, other folder
+    source.place('t6', 'B');
+    const job = await run(source, dest, { conflictPolicy: 'skip' });
+    expect([job.state, job.completedFiles, job.skippedFiles]).toEqual(['completed', 1, 5]);
+    expect(dest.tree('D')).toEqual([...TREE, 'Root/B/a.txt'].sort());
+    expect(folderNames(dest)).toEqual(['A', 'B', 'Empty', 'Root', 'deep', 'x/y']);
+  });
+
+  it('overwrite trashes only the old copy in the same folder', async () => {
+    const dest = new FakeDestProvider();
+    dest.folders.set('folder-R', { name: 'Root', parentId: 'D' });
+    dest.folders.set('folder-B', { name: 'B', parentId: 'folder-R' });
+    dest.addExisting('old-B', 'folder-B', 'same.txt', 7);
+    dest.addExisting('old-case', 'folder-B', 'SAME.txt', 7);
+    dest.addExisting('old-top', 'D', 'same.txt', 7);
+    expect((await run(tree(), dest, { conflictPolicy: 'overwrite' })).state).toBe('completed');
+    expect(dest.trashed).toEqual(['old-B']);
+    expect(dest.tree('D')).toEqual([...TREE, 'Root/B/SAME.txt', 'same.txt'].sort());
+  });
+
+  it('keeps every file when one folder holds the same name many times', async () => {
+    for (const conflictPolicy of ['skip', 'skip_if_same_size', 'overwrite', 'rename']) {
+      const source = new FakeSourceProvider();
+      source.addFolder('root', 'Root');
+      for (let i = 0; i < 10; i++) source.addFile(`s${i}`, 100 + i, i, undefined, 'same.txt');
+      const dest = new FakeDestProvider();
+      const job = await run(source, dest, { conflictPolicy });
+      expect([job.state, job.completedFiles]).toEqual(['completed', 10]);
+      expect(dest.tree('D')).toHaveLength(10);
+      expect(new Set(dest.tree('D')).size).toBe(conflictPolicy === 'rename' ? 10 : 1);
+      expect(dest.trashed).toEqual([]);
+    }
+  });
+
+  it('keeps the old file when the new upload fails', async () => {
+    const source = tree();
+    source.downloadStream = () => Promise.reject(new Error('broken'));
+    const dest = new FakeDestProvider();
+    dest.folders.set('folder-R', { name: 'Root', parentId: 'D' });
+    dest.addExisting('old', 'folder-R', 'a.txt', 7);
+    expect((await run(source, dest, { conflictPolicy: 'overwrite' })).state).toBe('failed');
+    expect(dest.trashed).toEqual([]);
+  });
+
+  it('plans a job of 20,000 files', async () => {
+    const source = new FakeSourceProvider();
+    source.addFolder('root', 'Root');
+    for (let i = 0; i < 20_000; i++) source.addFile(`n${i}`, 1, 1, undefined, `${i}.txt`);
+    const dest = new FakeDestProvider();
+    const engine = makeEngine(source, dest); // not started: planning only
+    const jobId = await engine.createJob({
+      userId,
+      name: 'many',
+      sourceAccountId,
+      destAccountId,
+      sourceSelection: [{ nodeId: 'root', path: 'Root', isFolder: true }],
+      destFolderId: 'D',
+    });
+    await poll(() => jobState(jobId), (s) => s === 'running' || s === 'failed', 60_000);
+    const [job] = await handle.db.select().from(jobs).where(eq(jobs.id, jobId));
+    expect([job!.state, job!.totalFiles]).toEqual(['running', 20_000]);
+    expect(await handle.db.$count(jobFiles, eq(jobFiles.jobId, jobId))).toBe(20_000);
+    await handle.db.delete(jobs).where(eq(jobs.id, jobId));
+  });
+});

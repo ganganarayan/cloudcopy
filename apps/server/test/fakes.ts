@@ -46,6 +46,16 @@ export class FakeSourceProvider implements CloudProvider {
   readonly deleted: string[] = [];
   private files = new Map<string, { size: number; seed: number; name: string; modified?: Date }>();
 
+  private folders = new Map<string, { name: string; parent: string }>();
+  private parentOf = new Map<string, string>();
+
+  addFolder(id: string, name: string, parent = ''): void {
+    this.folders.set(id, { name, parent });
+  }
+  /** Put a file in a folder. Files never placed are listed under any id (flat tests). */
+  place(id: string, folder: string): void {
+    this.parentOf.set(id, folder);
+  }
   addFile(id: string, size: number, seed = 7, modified?: Date, name = `${id}.bin`): void {
     this.files.set(id, { size, seed, name, modified });
   }
@@ -60,15 +70,19 @@ export class FakeSourceProvider implements CloudProvider {
   refresh(s: AuthState): Promise<AuthState> {
     return Promise.resolve(s);
   }
-  listFolders(): Promise<CloudObject[]> {
-    return Promise.resolve([]);
-  }
-  listFiles(): Promise<CloudObject[]> {
+  listFolders(parent?: string | null): Promise<CloudObject[]> {
     return Promise.resolve(
-      [...this.files].map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified })),
+      [...this.folders].filter(([, f]) => f.parent === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: true, size: 0 })),
+    );
+  }
+  listFiles(parent?: string | null): Promise<CloudObject[]> {
+    return Promise.resolve(
+      [...this.files].filter(([id]) => (this.parentOf.get(id) ?? parent) === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified })),
     );
   }
   getMetadata(id: string): Promise<CloudObject> {
+    const d = this.folders.get(id);
+    if (d) return Promise.resolve({ id, name: d.name, path: d.name, isFolder: true, size: 0 });
     const f = this.files.get(id);
     if (!f) return Promise.reject(new ProviderError('not_found', id));
     return Promise.resolve({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified });
@@ -129,6 +143,7 @@ export class FakeSourceProvider implements CloudProvider {
 
 interface FakeUpload {
   id: string;
+  parentId: string;
   name: string;
   size: number;
   received: Buffer;
@@ -154,11 +169,29 @@ export class FakeDestProvider implements CloudProvider {
   refresh(s: AuthState): Promise<AuthState> {
     return Promise.resolve(s);
   }
-  listFolders(): Promise<CloudObject[]> {
-    return Promise.resolve([]);
+  folders = new Map<string, { name: string; parentId: string }>();
+  readonly trashed: string[] = [];
+  failCreateFolder = 0; // the folder IS created, but the reply is lost, this many times
+
+  /** Every finished file as "folder/sub/name", sorted. */
+  tree(root: string): string[] {
+    const pathOf = (id: string): string => {
+      if (id === root) return '';
+      const f = this.folders.get(id)!;
+      return `${pathOf(f.parentId)}${f.name}/`;
+    };
+    return [...this.uploads.values()].filter((u) => u.done).map((u) => `${pathOf(u.parentId)}${u.name}`).sort();
   }
-  listFiles(): Promise<CloudObject[]> {
-    return Promise.resolve([]);
+  /** A file that was there before the job. */
+  addExisting(id: string, parentId: string, name: string, size: number): void {
+    this.uploads.set(id, { id, parentId, name, size, received: Buffer.alloc(size), done: true, modified: new Date(0) });
+  }
+  async listFolders(parent?: string | null): Promise<CloudObject[]> {
+    await new Promise((r) => setTimeout(r, 5));
+    return [...this.folders].filter(([, f]) => f.parentId === parent).map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: true, size: 0 }));
+  }
+  listFiles(parent?: string | null): Promise<CloudObject[]> {
+    return Promise.resolve([...this.uploads.values()].filter((u) => u.done && u.parentId === parent).map((u) => this.toObject(u)));
   }
   getMetadata(id: string): Promise<CloudObject> {
     const u = [...this.uploads.values()].find((x) => x.id === id);
@@ -169,8 +202,11 @@ export class FakeDestProvider implements CloudProvider {
     throw new NotSupportedError('fakeDest.downloadStream');
   }
   createUpload(meta: UploadMeta): Promise<UploadSession> {
+    if (this.folders.size > 0 && meta.parentId.startsWith('folder-') && !this.folders.has(meta.parentId)) {
+      return Promise.reject(new ProviderError('not_found', 'parent gone'));
+    }
     const uri = `mem://${++this.seq}`;
-    this.uploads.set(uri, { id: `drive-${this.seq}`, name: meta.name, size: meta.size, received: Buffer.alloc(0), done: false,
+    this.uploads.set(uri, { id: `drive-${this.seq}`, parentId: meta.parentId, name: meta.name, size: meta.size, received: Buffer.alloc(0), done: false,
       // Like Drive: no date given means the moment of the copy.
       modified: meta.modified ?? new Date() });
     return Promise.resolve({ sessionUri: uri });
@@ -227,11 +263,17 @@ export class FakeDestProvider implements CloudProvider {
     u.modified = modified;
     return Promise.resolve();
   }
-  delete(): Promise<void> {
+  delete(id: string): Promise<void> {
+    this.trashed.push(id);
+    for (const [k, u] of this.uploads) if (u.id === id) this.uploads.delete(k);
     return Promise.resolve();
   }
-  createFolder(): Promise<CloudObject> {
-    throw new NotSupportedError('createFolder');
+  async createFolder(parentId: string | null, name: string): Promise<CloudObject> {
+    await new Promise((r) => setTimeout(r, 5));
+    const id = `folder-${this.folders.size + 1}`;
+    this.folders.set(id, { name, parentId: parentId! });
+    if (this.failCreateFolder-- > 0) throw new ProviderError('server', 'reply lost', { retryAfterMs: 1 });
+    return { id, name, path: name, isFolder: true, size: 0 };
   }
   health(): Promise<HealthReport> {
     return Promise.resolve({ ok: true, latencyMs: 0 });

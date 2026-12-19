@@ -96,6 +96,7 @@ export interface CloudProvider {
   rename(id: string, name: string): Promise<void>;
   /** Set only the last-modified time of an existing object. Content is untouched. */
   setModified?(id: string, modified: Date): Promise<void>;
+  /** Goes to the provider's trash where there is one (capabilities.softDelete). */
   delete(id: string): Promise<void>;
   createFolder(parentId: string | null, name: string): Promise<CloudObject>;
 

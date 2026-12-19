@@ -114,9 +114,9 @@ export class GDriveProvider implements CloudProvider {
     return res;
   }
 
-  private async listChildren(parentId: string | null, onlyFolders: boolean): Promise<CloudObject[]> {
+  private async listChildren(parentId: string | null, kind: 'folders' | 'files'): Promise<CloudObject[]> {
     const parent = parentId ?? 'root';
-    const q = `'${parent}' in parents and trashed = false${onlyFolders ? ` and mimeType = '${FOLDER_MIME}'` : ''}`;
+    const q = `'${parent}' in parents and trashed = false and mimeType ${kind === 'folders' ? '=' : '!='} '${FOLDER_MIME}'`;
     const out: CloudObject[] = [];
     let pageToken: string | undefined;
     do {
@@ -138,11 +138,11 @@ export class GDriveProvider implements CloudProvider {
   }
 
   listFolders(parentId: string | null): Promise<CloudObject[]> {
-    return this.listChildren(parentId, true);
+    return this.listChildren(parentId, 'folders');
   }
 
   listFiles(parentId: string | null): Promise<CloudObject[]> {
-    return this.listChildren(parentId, false);
+    return this.listChildren(parentId, 'files');
   }
 
   async getMetadata(id: string): Promise<CloudObject> {
@@ -301,8 +301,13 @@ export class GDriveProvider implements CloudProvider {
     if (!res.ok) throw await driveError(res, 'setModified');
   }
 
+  /** Moves to the trash (kept 30 days by Google), never a permanent delete. */
   async delete(id: string): Promise<void> {
-    const res = await this.api(`/files/${id}?supportsAllDrives=true`, { method: 'DELETE' });
+    const res = await this.api(`/files/${id}?fields=id&supportsAllDrives=true`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trashed: true }),
+    });
     if (!res.ok && res.status !== 404) throw await driveError(res, 'delete');
   }
 

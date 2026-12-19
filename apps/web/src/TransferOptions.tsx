@@ -12,7 +12,7 @@ const PRESETS: Record<string, string[]> = {
 const CONFLICT_LABELS: Record<ConflictPolicy, string> = {
   skip: 'Skip if it already exists',
   skip_if_same_size: 'Skip only if same size',
-  overwrite: 'Overwrite existing',
+  overwrite: 'Overwrite existing (old copy goes to trash)',
   rename: 'Keep both (rename)',
 };
 

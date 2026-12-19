@@ -1,11 +1,21 @@
-import type { CloudProvider } from '@cloudcopy/provider-sdk';
+import type { CloudObject, CloudProvider } from '@cloudcopy/provider-sdk';
 
 export interface ScannedFile {
   sourceNodeId: string;
+  /** For display and filters. Use `dirs` and `name` to place the file: names may contain '/'. */
   sourcePath: string;
+  name: string;
+  /** Folder names from the selection down to the file. */
+  dirs: string[];
   sizeBytes: number;
   /** Epoch ms of last modification, when the provider reports it. */
   modified?: number;
+}
+
+export interface ScanResult {
+  files: ScannedFile[];
+  /** Folders with nothing in them, so they can be recreated too. */
+  emptyDirs: string[][];
 }
 
 export interface SelectionEntry {
@@ -14,47 +24,50 @@ export interface SelectionEntry {
   isFolder: boolean;
 }
 
+/** MEGA has no readable name for a node whose key is missing; keep such nodes apart and visible. */
+const nameOf = (o: CloudObject) => o.name || `unnamed-${o.id}`;
+
 /**
  * Expand a source selection into a flat list of files, recursing folders.
- * Paths are relative to the selection root so the destination tree can mirror them.
- * (Folder re-creation at the destination is a later refinement; for now files land
- * in the chosen destination folder using their relative path as the name hint.)
+ * A selected folder keeps its own name at the destination, with its tree below it.
  */
 export async function scanSelection(
   provider: CloudProvider,
   selection: SelectionEntry[],
   recurse = true,
-): Promise<ScannedFile[]> {
-  const out: ScannedFile[] = [];
+): Promise<ScanResult> {
+  const files: ScannedFile[] = [];
+  const emptyDirs: string[][] = [];
 
-  async function walkFolder(folderId: string, prefix: string): Promise<void> {
-    const [files, folders] = await Promise.all([
-      provider.listFiles(folderId),
-      provider.listFolders(folderId),
-    ]);
-    for (const f of files) {
-      out.push({
-        sourceNodeId: f.id,
-        sourcePath: `${prefix}${f.name}`,
-        sizeBytes: f.size,
-        modified: f.modified?.getTime(),
-      });
-    }
+  const add = (f: CloudObject, dirs: string[]) => {
+    const name = nameOf(f);
+    files.push({
+      sourceNodeId: f.id,
+      sourcePath: [...dirs, name].join('/'),
+      name,
+      dirs,
+      sizeBytes: f.size,
+      modified: f.modified?.getTime(),
+    });
+  };
+
+  async function walkFolder(folderId: string, dirs: string[]): Promise<void> {
+    const [children, folders] = await Promise.all([provider.listFiles(folderId), provider.listFolders(folderId)]);
+    for (const f of children) add(f, dirs);
+    if (children.length === 0 && folders.length === 0) emptyDirs.push(dirs);
     if (recurse) {
-      for (const d of folders) {
-        await walkFolder(d.id, `${prefix}${d.name}/`);
-      }
+      for (const d of folders) await walkFolder(d.id, [...dirs, nameOf(d)]);
     }
   }
 
   for (const entry of selection) {
     if (entry.isFolder) {
-      const name = entry.path.split('/').filter(Boolean).pop() ?? entry.path;
-      await walkFolder(entry.nodeId, `${name}/`);
+      const meta = await provider.getMetadata(entry.nodeId).catch(() => null);
+      const name = meta?.name || entry.path.split('/').filter(Boolean).pop();
+      await walkFolder(entry.nodeId, name ? [name] : []);
     } else {
-      const meta = await provider.getMetadata(entry.nodeId);
-      out.push({ sourceNodeId: meta.id, sourcePath: meta.name, sizeBytes: meta.size, modified: meta.modified?.getTime() });
+      add(await provider.getMetadata(entry.nodeId), []);
     }
   }
-  return out;
+  return { files, emptyDirs };
 }

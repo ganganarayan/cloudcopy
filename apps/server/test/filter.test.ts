@@ -6,6 +6,8 @@ import type { ScannedFile } from '../src/engine/scan.js';
 const file = (path: string, size = 100, modified?: number): ScannedFile => ({
   sourceNodeId: 'n',
   sourcePath: path,
+  name: path.split('/').pop()!,
+  dirs: path.split('/').slice(0, -1),
   sizeBytes: size,
   modified,
 });
