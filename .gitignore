@@ -25,3 +25,6 @@ Thumbs.db
 # Local secrets / notes
 Google Oauth.txt
 *.secret.txt
+
+# Google OAuth client downloads hold a secret
+client_secret*.json
