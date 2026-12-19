@@ -413,6 +413,30 @@ describe('folder tree and large jobs', () => {
     expect(dest.trashed).toEqual([]);
   });
 
+  it('recreates a folder that is deleted while the job runs', async () => {
+    const dest = new FakeDestProvider();
+    const create = dest.createUpload.bind(dest);
+    let removed = false;
+    dest.createUpload = (meta) => {
+      const b = [...dest.folders].find(([, f]) => f.name === 'B');
+      if (!removed && b && meta.parentId === b[0]) {
+        removed = true;
+        dest.folders.delete(b[0]);
+      }
+      return create(meta);
+    };
+    expect((await run(tree(), dest)).state).toBe('completed');
+    expect(removed).toBe(true);
+    expect(dest.tree('D')).toEqual([...TREE].sort());
+  });
+
+  it('fails instead of retrying forever when the chosen folder is gone', async () => {
+    const dest = new FakeDestProvider();
+    dest.rootGone = true;
+    const job = await run(tree(), dest);
+    expect([job.state, job.failedFiles]).toEqual(['failed', 5]);
+  });
+
   it('plans a job of 20,000 files', async () => {
     const source = new FakeSourceProvider();
     source.addFolder('root', 'Root');

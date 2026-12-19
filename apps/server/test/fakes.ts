@@ -171,6 +171,8 @@ export class FakeDestProvider implements CloudProvider {
   }
   folders = new Map<string, { name: string; parentId: string }>();
   readonly trashed: string[] = [];
+  rootGone = false;
+  private folderSeq = 0;
   failCreateFolder = 0; // the folder IS created, but the reply is lost, this many times
 
   /** Every finished file as "folder/sub/name", sorted. */
@@ -202,8 +204,8 @@ export class FakeDestProvider implements CloudProvider {
     throw new NotSupportedError('fakeDest.downloadStream');
   }
   createUpload(meta: UploadMeta): Promise<UploadSession> {
-    if (this.folders.size > 0 && meta.parentId.startsWith('folder-') && !this.folders.has(meta.parentId)) {
-      return Promise.reject(new ProviderError('not_found', 'parent gone'));
+    if (this.rootGone || (meta.parentId.startsWith('folder-') && !this.folders.has(meta.parentId))) {
+      return Promise.reject(new ProviderError('session_expired', 'parent gone')); // what the Drive adapter gives for a 404
     }
     const uri = `mem://${++this.seq}`;
     this.uploads.set(uri, { id: `drive-${this.seq}`, parentId: meta.parentId, name: meta.name, size: meta.size, received: Buffer.alloc(0), done: false,
@@ -270,7 +272,7 @@ export class FakeDestProvider implements CloudProvider {
   }
   async createFolder(parentId: string | null, name: string): Promise<CloudObject> {
     await new Promise((r) => setTimeout(r, 5));
-    const id = `folder-${this.folders.size + 1}`;
+    const id = `folder-${++this.folderSeq}`;
     this.folders.set(id, { name, parentId: parentId! });
     if (this.failCreateFolder-- > 0) throw new ProviderError('server', 'reply lost', { retryAfterMs: 1 });
     return { id, name, path: name, isFolder: true, size: 0 };

@@ -673,9 +673,13 @@ export class TransferEngine {
     };
     const session = await open().catch((err: unknown) => {
       // The folder was removed while the job ran: look again and recreate it once.
-      if (!(err instanceof ProviderError) || err.code !== 'not_found') throw err;
+      if (!isMissing(err)) throw err;
       this.folders.forget();
-      return open();
+      return open().catch((again: unknown) => {
+        // Still missing: the chosen folder itself is gone. Fail the file instead of retrying forever.
+        if (!isMissing(again)) throw again;
+        throw new ProviderError('not_found', `Destination folder not found: ${again.message}`, { cause: again });
+      });
     });
     await this.db.insert(uploadSessions).values({
       jobFileId: file.id,
@@ -800,6 +804,11 @@ export class TransferEngine {
   private publishJobState(jobId: string, state: JobState, error?: string): void {
     this.bus.publish({ t: 'job.state', jobId, state, error });
   }
+}
+
+/** Drive's adapter reports every 404 as session_expired, also for a missing folder. */
+function isMissing(err: unknown): err is ProviderError {
+  return err instanceof ProviderError && (err.code === 'not_found' || err.code === 'session_expired');
 }
 
 interface ClaimedFile {
