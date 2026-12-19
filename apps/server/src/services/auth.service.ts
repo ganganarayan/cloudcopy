@@ -1,0 +1,127 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { and, eq, gt, lt, sql } from 'drizzle-orm';
+import type { AppConfig } from '../config.js';
+import type { Db } from '../db/client.js';
+import { users, userSessions } from '../db/schema.js';
+import { hashPassword, verifyPassword } from '../security/password.js';
+
+export const SESSION_DAYS = 30;
+
+/** google_sub of the placeholder owner that single-user versions created. */
+const LEGACY_OWNER_SUB = 'local-owner';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string | null;
+  role: 'super_admin' | 'user';
+}
+
+const publicUser = {
+  id: users.id,
+  email: users.email,
+  displayName: users.displayName,
+  role: users.role,
+};
+
+const sha256 = (v: string) => createHash('sha256').update(v).digest();
+
+export class AuthService {
+  /**
+   * Proves that whoever creates the first super admin can read the server console.
+   * Derived from CREDENTIALS_KEY so it survives restarts without being stored.
+   */
+  readonly setupCode: string;
+  /** Compared against when the email is unknown, so timing does not reveal who has a login. */
+  private readonly decoyHash = hashPassword(randomBytes(16).toString('hex'));
+
+  constructor(
+    config: AppConfig,
+    private readonly db: Db,
+  ) {
+    this.setupCode = createHmac('sha256', Buffer.from(config.CREDENTIALS_KEY, 'base64'))
+      .update('cloudcopy super admin setup')
+      .digest('hex')
+      .slice(0, 20);
+  }
+
+  async needsSetup(): Promise<boolean> {
+    const rows = await this.db.select({ id: users.id }).from(users).where(eq(users.role, 'super_admin')).limit(1);
+    return rows.length === 0;
+  }
+
+  checkSetupCode(code: string): boolean {
+    return timingSafeEqual(sha256(code.trim().toLowerCase()), sha256(this.setupCode));
+  }
+
+  /**
+   * Create the first super admin. Takes over the single-user owner row when there
+   * is one, so accounts and jobs made before logins existed stay with them.
+   * Returns null when a super admin already exists.
+   */
+  async createFirstSuperAdmin(input: { email: string; password: string; displayName: string }): Promise<AuthUser | null> {
+    const values = {
+      email: input.email.toLowerCase(),
+      displayName: input.displayName,
+      passwordHash: await hashPassword(input.password),
+      role: 'super_admin' as const,
+      status: 'active' as const,
+      googleSub: null,
+    };
+    return this.db.transaction(async (tx) => {
+      // Two setups at once must not both succeed.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('cloudcopy_super_admin_setup'))`);
+      const existing = await tx.select({ id: users.id }).from(users).where(eq(users.role, 'super_admin')).limit(1);
+      if (existing[0]) return null;
+      const [claimed] = await tx.update(users).set(values).where(eq(users.googleSub, LEGACY_OWNER_SUB)).returning(publicUser);
+      if (claimed) return claimed;
+      const [created] = await tx.insert(users).values(values).returning(publicUser);
+      return created!;
+    });
+  }
+
+  async verifyLogin(email: string, password: string): Promise<AuthUser | null> {
+    const [row] = await this.db
+      .select({ ...publicUser, passwordHash: users.passwordHash, status: users.status })
+      .from(users)
+      .where(eq(users.email, email.toLowerCase()))
+      .limit(1);
+    const ok = await verifyPassword(password, row?.passwordHash ?? (await this.decoyHash));
+    if (!row || !row.passwordHash || !ok || row.status !== 'active') return null;
+    return { id: row.id, email: row.email, displayName: row.displayName, role: row.role };
+  }
+
+  /** Returns the cookie value. Only its hash is stored. */
+  async startSession(userId: string): Promise<string> {
+    const token = randomBytes(32).toString('base64url');
+    const now = new Date();
+    await this.db.delete(userSessions).where(lt(userSessions.expiresAt, now));
+    await this.db.insert(userSessions).values({
+      tokenHash: sha256(token).toString('hex'),
+      userId,
+      expiresAt: new Date(now.getTime() + SESSION_DAYS * 86_400_000),
+    });
+    await this.db.update(users).set({ lastLoginAt: now }).where(eq(users.id, userId));
+    return token;
+  }
+
+  async userForSession(token: string): Promise<AuthUser | null> {
+    const [row] = await this.db
+      .select(publicUser)
+      .from(userSessions)
+      .innerJoin(users, eq(users.id, userSessions.userId))
+      .where(
+        and(
+          eq(userSessions.tokenHash, sha256(token).toString('hex')),
+          gt(userSessions.expiresAt, new Date()),
+          eq(users.status, 'active'),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
+  }
+
+  async endSession(token: string): Promise<void> {
+    await this.db.delete(userSessions).where(eq(userSessions.tokenHash, sha256(token).toString('hex')));
+  }
+}

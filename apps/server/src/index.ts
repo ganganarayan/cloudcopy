@@ -7,7 +7,7 @@ import { LogService } from './services/log.service.js';
 import { EventService } from './services/event.service.js';
 import { FlagsService } from './services/flags.service.js';
 import { ProviderAccountService } from './services/provider-account.service.js';
-import { ensureDefaultUser } from './services/bootstrap-user.js';
+import { AuthService } from './services/auth.service.js';
 import { createMetrics } from './observability/metrics.js';
 import { ProviderRegistry } from './providers/registry.js';
 import { ProgressBus } from './realtime/bus.js';
@@ -39,7 +39,11 @@ try {
   const accounts = new ProviderAccountService(config, db);
   const engine = new TransferEngine(config, db, log, events, bus, metrics, registry);
 
-  const defaultUserId = await ensureDefaultUser(db);
+  const auth = new AuthService(config, db);
+  if (await auth.needsSetup()) {
+    // Console only: the code must not land in the logs table.
+    console.log(`No super admin yet. Open the app and create one with setup code: ${auth.setupCode}`);
+  }
 
   // Mirror engine events into the notification stream for the bell.
   events.onEvent((e) => {
@@ -48,7 +52,7 @@ try {
     }
   });
 
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, defaultUserId });
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth });
   await engine.start();
   await app.listen({ host: config.HOST, port: config.PORT });
   log.info('system', 'server listening', { host: config.HOST, port: config.PORT });

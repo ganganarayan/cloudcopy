@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { MegaProvider } from '../providers/mega/mega.provider.js';
 import { GDriveProvider } from '../providers/gdrive/gdrive.provider.js';
 import { buildConsentUrl, type GoogleOAuthConfig } from '../providers/gdrive/oauth.js';
@@ -60,6 +60,7 @@ export class ProviderAccountService {
       })
       .onConflictDoUpdate({
         target: [providerAccounts.userId, providerAccounts.providerId, providerAccounts.label],
+        targetWhere: isNull(providerAccounts.tenantId),
         set: { authBlob: sealJson(state, this.key), authMeta: state.meta, status: 'active' },
       })
       .returning();
@@ -79,9 +80,9 @@ export class ProviderAccountService {
   }
 
   /** Complete the Drive OAuth flow from the callback code+state. */
-  async finishDriveConnect(state: string, code: string): Promise<AccountSummary> {
+  async finishDriveConnect(userId: string, state: string, code: string): Promise<AccountSummary> {
     const entry = this.oauthState.get(state);
-    if (!entry) throw new Error('Invalid or expired OAuth state');
+    if (!entry || entry.userId !== userId) throw new Error('Invalid or expired OAuth state');
     this.oauthState.delete(state);
     const provider = new GDriveProvider(this.driveConfig());
     const authState = await provider.authenticate({ kind: 'oauth_code', code, redirectUri: this.driveConfig().redirectUri });
@@ -98,16 +99,20 @@ export class ProviderAccountService {
       })
       .onConflictDoUpdate({
         target: [providerAccounts.userId, providerAccounts.providerId, providerAccounts.label],
+        targetWhere: isNull(providerAccounts.tenantId),
         set: { authBlob: sealJson(authState, this.key), authMeta: authState.meta, status: 'active' },
       })
       .returning();
     return this.summary(row!);
   }
 
-  async remove(userId: string, accountId: string): Promise<void> {
-    await this.db
+  /** Returns false when the account is not this user's. */
+  async remove(userId: string, accountId: string): Promise<boolean> {
+    const rows = await this.db
       .delete(providerAccounts)
-      .where(and(eq(providerAccounts.id, accountId), eq(providerAccounts.userId, userId)));
+      .where(and(eq(providerAccounts.id, accountId), eq(providerAccounts.userId, userId)))
+      .returning({ id: providerAccounts.id });
+    return rows.length > 0;
   }
 
   private summary(r: typeof providerAccounts.$inferSelect): AccountSummary {

@@ -3,12 +3,14 @@ import {
   bigint,
   bigserial,
   boolean,
+  check,
   customType,
   index,
   integer,
   jsonb,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -77,18 +79,107 @@ export const uploadSessionStateEnum = pgEnum('upload_session_state', [
 
 export const integrityAlgorithmEnum = pgEnum('integrity_algorithm', ['sha256', 'md5', 'crc32c']);
 
-// ── users / providers / accounts ────────────────────────────────────────────
+// ── users ───────────────────────────────────────────────────────────────────
 
-export const users = pgTable('users', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  googleSub: text('google_sub').unique().notNull(),
-  email: text('email').unique().notNull(),
-  displayName: text('display_name'),
-  avatarUrl: text('avatar_url'),
-  role: text('role').notNull().default('admin'), // 'admin' | 'member'
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
-});
+/** One person, one login. What they may do inside a tenant lives in tenant_members. */
+export const users = pgTable(
+  'users',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    /** Set only for people who sign in with Google. */
+    googleSub: text('google_sub').unique(),
+    /** Always stored lower case. */
+    email: text('email').unique().notNull(),
+    /** scrypt hash. NULL = cannot sign in with a password. */
+    passwordHash: text('password_hash'),
+    displayName: text('display_name'),
+    avatarUrl: text('avatar_url'),
+    /** Platform-wide role. super_admin sits above every tenant. */
+    role: text('role').$type<'super_admin' | 'user'>().notNull().default('user'),
+    status: text('status').$type<'active' | 'disabled'>().notNull().default('active'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
+  },
+  (t) => [
+    check('ck_users_role', sql`${t.role} IN ('super_admin','user')`),
+    check('ck_users_status', sql`${t.status} IN ('active','disabled')`),
+  ],
+);
+
+// ── tenants ─────────────────────────────────────────────────────────────────
+
+/** A customer workspace. Retired by status, not deleted, so its history stays intact. */
+export const tenants = pgTable(
+  'tenants',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    slug: text('slug').unique().notNull(),
+    name: text('name').notNull(),
+    status: text('status').$type<'active' | 'suspended' | 'archived'>().notNull().default('active'),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [check('ck_tenants_status', sql`${t.status} IN ('active','suspended','archived')`)],
+);
+
+export const tenantMembers = pgTable(
+  'tenant_members',
+  {
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    role: text('role').$type<'owner' | 'admin' | 'member'>().notNull().default('member'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.userId] }),
+    index('idx_tm_user').on(t.userId),
+    check('ck_tm_role', sql`${t.role} IN ('owner','admin','member')`),
+  ],
+);
+
+/** Per-tenant configuration. Platform-wide configuration stays in settings. */
+export const tenantSettings = pgTable(
+  'tenant_settings',
+  {
+    tenantId: uuid('tenant_id')
+      .notNull()
+      .references(() => tenants.id, { onDelete: 'cascade' }),
+    key: text('key').notNull(),
+    /** Plain value. Exactly one of value and secret is set. */
+    value: jsonb('value'),
+    /** AES-256-GCM sealed value, for keys and passwords. */
+    secret: bytea('secret'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.key] }),
+    check('ck_ts_value_or_secret', sql`num_nonnulls(${t.value}, ${t.secret}) = 1`),
+  ],
+);
+
+/** Signed-in browsers. Only a hash of the cookie is stored. */
+export const userSessions = pgTable(
+  'user_sessions',
+  {
+    tokenHash: text('token_hash').primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    /** Tenant being worked in. NULL = platform level. */
+    tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [index('idx_sess_user').on(t.userId), index('idx_sess_expires').on(t.expiresAt)],
+);
+
+// ── providers / accounts ────────────────────────────────────────────────────
 
 /** Static catalog of supported providers + their versioned capabilities. */
 export const providers = pgTable('providers', {
@@ -105,6 +196,8 @@ export const providerAccounts = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    /** Owning tenant. NULL = platform level (the super admin's own). */
+    tenantId: uuid('tenant_id').references(() => tenants.id),
     providerId: text('provider_id')
       .notNull()
       .references(() => providers.id),
@@ -123,8 +216,15 @@ export const providerAccounts = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    uniqueIndex('uq_pa_user_provider_label').on(t.userId, t.providerId, t.label),
+    // Two indexes because NULL tenants never collide in a plain unique index.
+    uniqueIndex('uq_pa_user_provider_label')
+      .on(t.userId, t.providerId, t.label)
+      .where(sql`${t.tenantId} IS NULL`),
+    uniqueIndex('uq_pa_tenant_user_provider_label')
+      .on(t.tenantId, t.userId, t.providerId, t.label)
+      .where(sql`${t.tenantId} IS NOT NULL`),
     index('idx_pa_user').on(t.userId),
+    index('idx_pa_tenant').on(t.tenantId),
   ],
 );
 
@@ -178,6 +278,8 @@ export const jobs = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => users.id),
+    /** Owning tenant. NULL = platform level (the super admin's own). */
+    tenantId: uuid('tenant_id').references(() => tenants.id),
     sourceAccountId: uuid('source_account_id')
       .notNull()
       .references(() => providerAccounts.id),
@@ -212,6 +314,7 @@ export const jobs = pgTable(
       .on(t.state)
       .where(sql`${t.state} IN ('queued','preparing','scanning','planning','running','retrying')`),
     index('idx_jobs_user_created').on(t.userId, t.createdAt),
+    index('idx_jobs_tenant_created').on(t.tenantId, t.createdAt),
   ],
 );
 
@@ -385,6 +488,8 @@ export const events = pgTable(
   {
     id: bigserial('id', { mode: 'number' }).primaryKey(),
     userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    /** Owning tenant. NULL = platform level (the super admin's own). */
+    tenantId: uuid('tenant_id').references(() => tenants.id),
     type: text('type').notNull(),
     payload: jsonb('payload').notNull().default({}),
     /** Set only for notification-type events when the user reads them. */
@@ -396,6 +501,7 @@ export const events = pgTable(
       .on(t.userId, t.createdAt)
       .where(sql`${t.readAt} IS NULL`),
     index('idx_events_type_created').on(t.type, t.createdAt),
+    index('idx_events_tenant_created').on(t.tenantId, t.createdAt),
   ],
 );
 
@@ -424,6 +530,8 @@ export const templates = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    /** Owning tenant. NULL = platform level (the super admin's own). */
+    tenantId: uuid('tenant_id').references(() => tenants.id),
     name: text('name').notNull(),
     sourceAccountId: uuid('source_account_id')
       .notNull()
@@ -438,7 +546,7 @@ export const templates = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index('idx_templates_user').on(t.userId)],
+  (t) => [index('idx_templates_user').on(t.userId), index('idx_templates_tenant').on(t.tenantId)],
 );
 
 export const schedules = pgTable(

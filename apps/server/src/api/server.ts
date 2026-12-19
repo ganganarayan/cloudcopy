@@ -11,6 +11,8 @@ import type { ProviderAccountService } from '../services/provider-account.servic
 import type { Metrics } from '../observability/metrics.js';
 import type { TransferEngine } from '../engine/engine.js';
 import type { ProgressBus } from '../realtime/bus.js';
+import type { AuthService, AuthUser } from '../services/auth.service.js';
+import { registerAuth } from './routes/auth.routes.js';
 import { registerAccountRoutes } from './routes/accounts.routes.js';
 import { registerBrowseRoutes } from './routes/browse.routes.js';
 import { registerJobRoutes } from './routes/jobs.routes.js';
@@ -26,13 +28,16 @@ export interface AppContext {
   accounts: ProviderAccountService;
   engine: TransferEngine;
   bus: ProgressBus;
-  /** Single-user mode: every request acts as this user. */
-  defaultUserId: string;
+  auth: AuthService;
 }
 
 declare module 'fastify' {
   interface FastifyInstance {
     ctx: AppContext;
+  }
+  interface FastifyRequest {
+    /** The signed-in user. Set on every /api/v1 route except /auth. */
+    user: AuthUser;
   }
 }
 
@@ -42,6 +47,8 @@ export async function buildServer(ctx: AppContext) {
   const app = Fastify({
     loggerInstance: ctx.log.pino.child({ category: 'api' }),
     disableRequestLogging: ctx.config.NODE_ENV === 'production',
+    // One proxy (Railway edge or Caddy) sits in front; trust only the address it adds.
+    trustProxy: 1,
   });
 
   app.decorate('ctx', ctx);
@@ -62,6 +69,7 @@ export async function buildServer(ctx: AppContext) {
 
   await app.register(
     async (api) => {
+      registerAuth(api, ctx); // first: it guards everything registered after it
       registerAccountRoutes(api, ctx);
       registerBrowseRoutes(api, ctx);
       registerJobRoutes(api, ctx);
@@ -92,6 +100,13 @@ export async function buildServer(ctx: AppContext) {
       uptimeSec: Math.round((Date.now() - startedAt) / 1000),
     }),
   );
+
+  // Which commit is live, to check a deploy against the pushed SHA.
+  app.get('/api/version', async () => ({
+    version: '0.1.0',
+    commit: process.env.RAILWAY_GIT_COMMIT_SHA ?? null,
+    branch: process.env.RAILWAY_GIT_BRANCH ?? null,
+  }));
 
   app.get('/metrics', async (_req, reply) => {
     reply.header('content-type', ctx.metrics.registry.contentType);

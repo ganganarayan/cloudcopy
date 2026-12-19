@@ -56,7 +56,7 @@ beforeAll(async () => {
   await runMigrations(handle.db);
   await seedProviders(handle.db);
 
-  const [u] = await handle.db.insert(users).values({ googleSub: 'test', email: 'test@t.co', role: 'admin' }).returning({ id: users.id });
+  const [u] = await handle.db.insert(users).values({ googleSub: 'test', email: 'test@t.co', role: 'user' }).returning({ id: users.id });
   userId = u!.id;
   const [src] = await handle.db
     .insert(providerAccounts)

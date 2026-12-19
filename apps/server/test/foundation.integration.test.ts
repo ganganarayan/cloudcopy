@@ -13,7 +13,7 @@ import { LogService } from '../src/services/log.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { FlagsService } from '../src/services/flags.service.js';
 import { ProviderAccountService } from '../src/services/provider-account.service.js';
-import { ensureDefaultUser } from '../src/services/bootstrap-user.js';
+import { AuthService } from '../src/services/auth.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
 import { TransferEngine } from '../src/engine/engine.js';
@@ -48,7 +48,7 @@ afterAll(async () => {
 });
 
 describe('migrations + seed', () => {
-  it('created all 17 tables', async () => {
+  it('created all tables', async () => {
     const res = await handle.db.execute(
       sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
     );
@@ -57,6 +57,7 @@ describe('migrations + seed', () => {
       'users', 'providers', 'provider_accounts', 'inventories', 'inventory_entries',
       'jobs', 'execution_plans', 'job_plan_entries', 'job_files', 'file_chunks',
       'upload_sessions', 'logs', 'events', 'settings', 'feature_flags', 'templates', 'schedules',
+      'tenants', 'tenant_members', 'tenant_settings', 'user_sessions',
     ]) {
       expect(names).toContain(expected);
     }
@@ -128,7 +129,6 @@ describe('http server', () => {
     const bus = new ProgressBus();
     const metrics = createMetrics();
     const engine = new TransferEngine(config, handle.db, log, events, bus, metrics);
-    const defaultUserId = await ensureDefaultUser(handle.db);
     const app = await buildServer({
       config,
       db: handle.db,
@@ -139,7 +139,7 @@ describe('http server', () => {
       accounts: new ProviderAccountService(config, handle.db),
       engine,
       bus,
-      defaultUserId,
+      auth: new AuthService(config, handle.db),
     });
 
     const health = await app.inject({ method: 'GET', url: '/healthz' });

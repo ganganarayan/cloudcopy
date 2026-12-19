@@ -61,7 +61,8 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 
 ## Known limits (pragmatic first pass)
 
-- Single-user (no login wall); every request is the local owner.
+- Only a super admin can sign in. On first start the server prints a setup code to its console; open the app and use it once to create the super admin, who takes over any existing accounts and jobs.
+- The schema is ready for tenants (tenants, tenant_members, tenant_settings, and a tenant_id on accounts, jobs, events and templates), but no screen creates them yet. A NULL tenant_id means platform level.
 - Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none). Folders do not.
 - The folder tree is recreated inside the chosen folder, empty folders included. Same-named folders in one place are merged.
 - Overwrite moves the old Drive file to the trash, and only after the new one has arrived.

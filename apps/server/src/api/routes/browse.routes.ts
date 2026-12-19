@@ -5,11 +5,11 @@ import { providerAccounts } from '../../db/schema.js';
 import type { AccountRow } from '../../providers/registry.js';
 
 export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): void {
-  async function accountRow(id: string): Promise<AccountRow | null> {
+  async function accountRow(userId: string, id: string): Promise<AccountRow | null> {
     const rows = await ctx.db
       .select({ id: providerAccounts.id, providerId: providerAccounts.providerId, authBlob: providerAccounts.authBlob })
       .from(providerAccounts)
-      .where(and(eq(providerAccounts.id, id), eq(providerAccounts.userId, ctx.defaultUserId)))
+      .where(and(eq(providerAccounts.id, id), eq(providerAccounts.userId, userId)))
       .limit(1);
     return rows[0] ?? null;
   }
@@ -18,7 +18,7 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
   app.get('/accounts/:id/browse', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { parentId } = req.query as { parentId?: string };
-    const account = await accountRow(id);
+    const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     try {
       const provider = await ctx.engine.getRegistry().connect(account);
@@ -41,7 +41,7 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
   app.get('/accounts/:id/search', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { q } = req.query as { q?: string };
-    const account = await accountRow(id);
+    const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     if (!q || q.trim().length < 1) return { folders: [] };
     try {
@@ -57,7 +57,7 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
   app.get('/accounts/:id/meta', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { fileId } = req.query as { fileId?: string };
-    const account = await accountRow(id);
+    const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     if (!fileId) return reply.status(400).send({ statusCode: 400, error: 'BadRequest', message: 'fileId required' });
     try {
@@ -71,7 +71,7 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
 
   app.get('/accounts/:id/quota', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const account = await accountRow(id);
+    const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     const provider = await ctx.engine.getRegistry().connect(account);
     return provider.quota();

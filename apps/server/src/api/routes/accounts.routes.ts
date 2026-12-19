@@ -9,12 +9,12 @@ const megaBody = z.object({
 });
 
 export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): void {
-  app.get('/accounts', async () => ({ accounts: await ctx.accounts.list(ctx.defaultUserId) }));
+  app.get('/accounts', async (req) => ({ accounts: await ctx.accounts.list(req.user.id) }));
 
   app.post('/accounts/mega', async (req, reply) => {
     const body = megaBody.parse(req.body);
     try {
-      const account = await ctx.accounts.addMega(ctx.defaultUserId, body.label, body.email, body.password);
+      const account = await ctx.accounts.addMega(req.user.id, body.label, body.email, body.password);
       return { account };
     } catch (err) {
       ctx.log.warn('auth', 'MEGA connect failed', { err: (err as Error).message });
@@ -23,9 +23,9 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): vo
   });
 
   // Returns the Google consent URL for the browser to open.
-  app.get('/accounts/gdrive/connect', async (_req, reply) => {
+  app.get('/accounts/gdrive/connect', async (req, reply) => {
     try {
-      return { url: ctx.accounts.startDriveConnect(ctx.defaultUserId) };
+      return { url: ctx.accounts.startDriveConnect(req.user.id) };
     } catch (err) {
       return reply.status(400).send({ statusCode: 400, error: 'ConfigError', message: (err as Error).message });
     }
@@ -38,7 +38,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): vo
       return reply.redirect(`/?drive=error`);
     }
     try {
-      await ctx.accounts.finishDriveConnect(q.state, q.code);
+      await ctx.accounts.finishDriveConnect(req.user.id, q.state, q.code);
       return reply.redirect(`/?drive=connected`);
     } catch (err) {
       ctx.log.warn('auth', 'Drive connect failed', { err: (err as Error).message });
@@ -48,8 +48,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): vo
 
   app.delete('/accounts/:id', async (req) => {
     const { id } = req.params as { id: string };
-    ctx.engine.getRegistry().invalidate(id);
-    await ctx.accounts.remove(ctx.defaultUserId, id);
+    if (await ctx.accounts.remove(req.user.id, id)) ctx.engine.getRegistry().invalidate(id);
     return { ok: true };
   });
 }

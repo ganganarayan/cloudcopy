@@ -1,0 +1,187 @@
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import EmbeddedPostgres from 'embedded-postgres';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { eq, sql } from 'drizzle-orm';
+import { loadConfig } from '../src/config.js';
+import { createDb, type DbHandle } from '../src/db/client.js';
+import { runMigrations } from '../src/db/migrate.js';
+import { seedProviders } from '../src/db/seed.js';
+import { jobs, providerAccounts, tenants, users, userSessions } from '../src/db/schema.js';
+import { LogService } from '../src/services/log.service.js';
+import { EventService } from '../src/services/event.service.js';
+import { FlagsService } from '../src/services/flags.service.js';
+import { ProviderAccountService } from '../src/services/provider-account.service.js';
+import { AuthService } from '../src/services/auth.service.js';
+import { createMetrics } from '../src/observability/metrics.js';
+import { ProgressBus } from '../src/realtime/bus.js';
+import { TransferEngine } from '../src/engine/engine.js';
+import { buildServer } from '../src/api/server.js';
+
+const PORT = 54331;
+const MIGRATIONS = join(__dirname, '../src/db/migrations');
+const config = loadConfig({
+  DATABASE_URL: `postgres://postgres:postgres@localhost:${PORT}/cloudcopy_test`,
+  CREDENTIALS_KEY: randomBytes(32).toString('base64'),
+  LOG_LEVEL: 'silent',
+} as NodeJS.ProcessEnv);
+const admin = { displayName: 'Boss', email: 'Boss@Example.com', password: randomBytes(12).toString('hex') };
+
+let pg: EmbeddedPostgres;
+let dataDir: string;
+let oldMigrations: string;
+let handle: DbHandle;
+let auth: AuthService;
+let app: Awaited<ReturnType<typeof buildServer>>;
+let log: LogService;
+let ownerId: string;
+let legacyAccountId: string;
+let cookie: string;
+
+beforeAll(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'cloudcopy-auth-'));
+  pg = new EmbeddedPostgres({ databaseDir: dataDir, user: 'postgres', password: 'postgres', port: PORT, persistent: false });
+  await pg.initialise();
+  await pg.start();
+  await pg.createDatabase('cloudcopy_test');
+  handle = createDb(config.DATABASE_URL);
+
+  // A database as single-user versions left it: migrations 0000 to 0002 plus the placeholder owner.
+  oldMigrations = mkdtempSync(join(tmpdir(), 'cloudcopy-mig-'));
+  cpSync(MIGRATIONS, oldMigrations, { recursive: true });
+  const journalPath = join(oldMigrations, 'meta/_journal.json');
+  const journal = JSON.parse(readFileSync(journalPath, 'utf8'));
+  journal.entries = journal.entries.slice(0, 3);
+  writeFileSync(journalPath, JSON.stringify(journal));
+  await migrate(handle.db, { migrationsFolder: oldMigrations });
+  await seedProviders(handle.db);
+  const owner = await handle.db.execute(
+    sql`INSERT INTO users (google_sub, email, role) VALUES ('local-owner', 'owner@cloudcopy.local', 'admin') RETURNING id`,
+  );
+  ownerId = owner.rows[0]!.id as string;
+  const account = await handle.db.execute(
+    sql`INSERT INTO provider_accounts (user_id, provider_id, label, auth_blob) VALUES (${ownerId}, 'mega', 'old', '\\x00') RETURNING id`,
+  );
+  legacyAccountId = account.rows[0]!.id as string;
+
+  await runMigrations(handle.db);
+
+  log = new LogService(handle.db, { level: 'silent' });
+  const events = new EventService(handle.db);
+  const bus = new ProgressBus();
+  const metrics = createMetrics();
+  auth = new AuthService(config, handle.db);
+  app = await buildServer({
+    config, db: handle.db, log, events, flags: new FlagsService(handle.db), metrics,
+    accounts: new ProviderAccountService(config, handle.db),
+    engine: new TransferEngine(config, handle.db, log, events, bus, metrics),
+    bus, auth,
+  });
+});
+
+afterAll(async () => {
+  await app?.close();
+  await log?.close();
+  await handle?.pool.end();
+  await pg?.stop();
+  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(oldMigrations, { recursive: true, force: true });
+});
+
+const post = (url: string, payload: object, remoteAddress = '10.0.0.1') =>
+  app.inject({ method: 'POST', url: `/api/v1${url}`, payload, remoteAddress });
+const get = (url: string, c?: string) =>
+  app.inject({ method: 'GET', url: `/api/v1${url}`, headers: c ? { cookie: c } : {} });
+
+describe('super admin and logins', () => {
+  it('closes every data route to strangers', async () => {
+    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/ws']) {
+      expect((await get(url)).statusCode, url).toBe(401);
+    }
+    expect((await get('/accounts', 'cc_session=made-up')).statusCode).toBe(401);
+    expect((await get('/auth/state')).json()).toEqual({ user: null, needsSetup: true });
+  });
+
+  it('refuses setup without the right code', async () => {
+    expect((await post('/auth/setup', { ...admin, code: 'wrong' })).statusCode).toBe(403);
+    expect(await auth.needsSetup()).toBe(true);
+  });
+
+  it('creates exactly one super admin, who inherits the old accounts', async () => {
+    const results = await Promise.all([1, 2, 3].map(() => post('/auth/setup', { ...admin, code: auth.setupCode })));
+    expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409, 409]);
+    const ok = results.find((r) => r.statusCode === 200)!;
+    expect(ok.json().user).toMatchObject({ id: ownerId, email: 'boss@example.com', role: 'super_admin' });
+    const setCookie = String(ok.headers['set-cookie']);
+    expect(setCookie).toMatch(/HttpOnly; SameSite=Lax/);
+    cookie = setCookie.split(';')[0]!;
+    const accounts = (await get('/accounts', cookie)).json().accounts;
+    expect(accounts.map((a: { id: string }) => a.id)).toEqual([legacyAccountId]);
+  });
+
+  it('stores neither the password nor the cookie', async () => {
+    const [u] = await handle.db.select().from(users).where(eq(users.id, ownerId));
+    expect(u!.passwordHash).toMatch(/^scrypt\$/);
+    const [s] = await handle.db.select().from(userSessions);
+    expect(cookie).not.toContain(s!.tokenHash);
+  });
+
+  it('signs in and out', async () => {
+    expect((await post('/auth/login', { email: admin.email, password: 'nope' })).statusCode).toBe(401);
+    expect((await post('/auth/login', { email: 'nobody@example.com', password: 'nope' })).statusCode).toBe(401);
+    const res = await post('/auth/login', { email: admin.email, password: admin.password });
+    expect(res.statusCode).toBe(200);
+    const c = String(res.headers['set-cookie']).split(';')[0]!;
+    expect((await get('/jobs', c)).statusCode).toBe(200);
+    await app.inject({ method: 'POST', url: '/api/v1/auth/logout', headers: { cookie: c } });
+    expect((await get('/jobs', c)).statusCode).toBe(401);
+  });
+
+  it('stops guessing after 10 failures from one address', async () => {
+    for (let i = 0; i < 10; i++) await post('/auth/login', { email: admin.email, password: 'nope' }, '10.0.0.9');
+    expect((await post('/auth/login', { email: admin.email, password: admin.password }, '10.0.0.9')).statusCode).toBe(429);
+    expect((await post('/auth/login', { email: admin.email, password: admin.password }, '10.0.0.8')).statusCode).toBe(200);
+  });
+
+  it("hides another user's accounts and jobs", async () => {
+    const [other] = await handle.db.insert(users).values({ email: 'other@example.com' }).returning();
+    const [account] = await handle.db
+      .insert(providerAccounts)
+      .values({ userId: other!.id, providerId: 'mega', label: 'theirs', authBlob: Buffer.from('x') })
+      .returning();
+    const [job] = await handle.db
+      .insert(jobs)
+      .values({ userId: other!.id, name: 'j', sourceAccountId: account!.id, destAccountId: account!.id, sourceSelection: [], destFolderId: 'root' })
+      .returning();
+    expect((await get(`/jobs/${job!.id}`, cookie)).statusCode).toBe(404);
+    expect((await get(`/jobs/${job!.id}/files`, cookie)).statusCode).toBe(404);
+    const cancel = await app.inject({ method: 'POST', url: `/api/v1/jobs/${job!.id}/cancel`, headers: { cookie } });
+    expect(cancel.statusCode).toBe(404);
+    const create = await app.inject({
+      method: 'POST', url: '/api/v1/jobs', headers: { cookie },
+      payload: { name: 'x', sourceAccountId: account!.id, destAccountId: legacyAccountId, sourceSelection: [{ nodeId: 'n', path: 'p', isFolder: false }], destFolderId: 'root' },
+    });
+    expect(create.statusCode).toBe(404);
+  });
+
+  it('locks out a disabled user at once', async () => {
+    await handle.db.update(users).set({ status: 'disabled' }).where(eq(users.id, ownerId));
+    expect((await get('/accounts', cookie)).statusCode).toBe(401);
+    await handle.db.update(users).set({ status: 'active' }).where(eq(users.id, ownerId));
+  });
+});
+
+describe('tenant schema', () => {
+  it('lets one person connect the same account once per tenant and once at platform level', async () => {
+    const rows = await handle.db.insert(tenants).values([{ slug: 'a', name: 'A' }, { slug: 'b', name: 'B' }]).returning();
+    const add = (tenantId: string | null) =>
+      handle.db.insert(providerAccounts).values({ userId: ownerId, tenantId, providerId: 'gdrive', label: 'same', authBlob: Buffer.from('x') });
+    for (const id of [null, rows[0]!.id, rows[1]!.id]) {
+      await add(id);
+      await expect(add(id)).rejects.toThrow();
+    }
+  });
+});

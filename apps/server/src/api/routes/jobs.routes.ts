@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppContext } from '../server.js';
-import { jobFiles, jobs } from '../../db/schema.js';
+import { jobFiles, jobs, providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
 
 const selectionEntry = z.object({
@@ -22,18 +22,37 @@ const createJobBody = z.object({
   options: transferOptionsSchema.optional(),
 });
 
-export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
-  app.post('/jobs', async (req, reply) => {
-    const body = createJobBody.parse(req.body);
-    const id = await ctx.engine.createJob({ userId: ctx.defaultUserId, ...body });
-    return reply.status(201).send({ id });
-  });
+const notFound = { statusCode: 404, error: 'NotFound', message: 'job not found' };
 
-  app.get('/jobs', async () => {
+export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
+  async function ownJob(userId: string, id: string) {
     const rows = await ctx.db
       .select()
       .from(jobs)
-      .where(eq(jobs.userId, ctx.defaultUserId))
+      .where(and(eq(jobs.id, id), eq(jobs.userId, userId)))
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  app.post('/jobs', async (req, reply) => {
+    const body = createJobBody.parse(req.body);
+    const wanted = [...new Set([body.sourceAccountId, body.destAccountId])];
+    const owned = await ctx.db
+      .select({ id: providerAccounts.id })
+      .from(providerAccounts)
+      .where(and(inArray(providerAccounts.id, wanted), eq(providerAccounts.userId, req.user.id)));
+    if (owned.length !== wanted.length) {
+      return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
+    }
+    const id = await ctx.engine.createJob({ userId: req.user.id, ...body });
+    return reply.status(201).send({ id });
+  });
+
+  app.get('/jobs', async (req) => {
+    const rows = await ctx.db
+      .select()
+      .from(jobs)
+      .where(eq(jobs.userId, req.user.id))
       .orderBy(desc(jobs.createdAt))
       .limit(100);
     return { jobs: rows.map(jobSummary) };
@@ -41,13 +60,14 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
 
   app.get('/jobs/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const rows = await ctx.db.select().from(jobs).where(eq(jobs.id, id)).limit(1);
-    if (!rows[0]) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'job not found' });
-    return { job: jobSummary(rows[0]) };
+    const job = await ownJob(req.user.id, id);
+    if (!job) return reply.status(404).send(notFound);
+    return { job: jobSummary(job) };
   });
 
-  app.get('/jobs/:id/files', async (req) => {
+  app.get('/jobs/:id/files', async (req, reply) => {
     const { id } = req.params as { id: string };
+    if (!(await ownJob(req.user.id, id))) return reply.status(404).send(notFound);
     const rows = await ctx.db
       .select()
       .from(jobFiles)
@@ -71,8 +91,9 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
 
   // Job-level (global) controls.
   for (const action of ['pause', 'resume', 'cancel', 'retry'] as const) {
-    app.post(`/jobs/:id/${action}`, async (req) => {
+    app.post(`/jobs/:id/${action}`, async (req, reply) => {
       const { id } = req.params as { id: string };
+      if (!(await ownJob(req.user.id, id))) return reply.status(404).send(notFound);
       await ctx.engine[action](id);
       return { ok: true };
     });
@@ -81,8 +102,16 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
   // Per-file (selective) controls.
   const fileActions = { pause: 'pauseFile', resume: 'resumeFile', cancel: 'cancelFile' } as const;
   for (const [action, method] of Object.entries(fileActions)) {
-    app.post(`/jobs/:id/files/:fileId/${action}`, async (req) => {
-      const { fileId } = req.params as { fileId: string };
+    app.post(`/jobs/:id/files/:fileId/${action}`, async (req, reply) => {
+      const { id, fileId } = req.params as { id: string; fileId: string };
+      const file = (await ownJob(req.user.id, id))
+        ? await ctx.db
+            .select({ id: jobFiles.id })
+            .from(jobFiles)
+            .where(and(eq(jobFiles.id, fileId), eq(jobFiles.jobId, id)))
+            .limit(1)
+        : [];
+      if (!file[0]) return reply.status(404).send(notFound);
       await ctx.engine[method as (typeof fileActions)[keyof typeof fileActions]](fileId);
       return { ok: true };
     });

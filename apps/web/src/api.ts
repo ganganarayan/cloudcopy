@@ -69,8 +69,19 @@ export interface JobFile {
   error: string | null;
 }
 
+export interface User {
+  id: string;
+  email: string;
+  displayName: string | null;
+  role: 'super_admin' | 'user';
+}
+
+/** Fired when the server no longer recognises this browser's session. */
+export const SIGNED_OUT_EVENT = 'cloudcopy:signed-out';
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event(SIGNED_OUT_EVENT));
     const body = (await res.json().catch(() => ({}))) as { message?: string };
     throw new Error(body.message ?? `${res.status} ${res.statusText}`);
   }
@@ -79,7 +90,20 @@ async function json<T>(res: Response): Promise<T> {
 
 const base = '/api/v1';
 
+const postJson = (path: string, body: unknown) =>
+  fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
 export const api = {
+  authState: () => fetch(`${base}/auth/state`).then((r) => json<{ user: User | null; needsSetup: boolean }>(r)),
+  login: (input: { email: string; password: string }) =>
+    postJson('/auth/login', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
+  setup: (input: { code: string; displayName: string; email: string; password: string }) =>
+    postJson('/auth/setup', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
+  logout: () => fetch(`${base}/auth/logout`, { method: 'POST' }).then((r) => json(r)),
   listAccounts: () => fetch(`${base}/accounts`).then((r) => json<{ accounts: Account[] }>(r)).then((d) => d.accounts),
   addMega: (email: string, password: string, label = '') =>
     fetch(`${base}/accounts/mega`, {

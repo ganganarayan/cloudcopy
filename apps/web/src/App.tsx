@@ -8,6 +8,7 @@ import {
   type Job,
   type JobFile,
   type TransferOptions,
+  type User,
 } from './api.js';
 import { FolderPane, type Selected } from './FolderPane.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
@@ -21,7 +22,7 @@ export interface FileProgress {
   etaSec: number | null;
 }
 
-export function App() {
+export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [fileProgress, setFileProgress] = useState<Map<string, FileProgress>>(new Map());
@@ -141,6 +142,14 @@ export function App() {
         <h1 className="text-lg font-semibold flex items-center gap-2">
           <span>☁️</span> Cloud Copy
         </h1>
+        <div className="flex items-center gap-4">
+        <div className="text-sm text-right hidden sm:block">
+          <div>{user.displayName ?? user.email}</div>
+          {user.role === 'super_admin' && <div className="text-xs text-sky-400">Super admin</div>}
+        </div>
+        <button className="text-sm px-2 py-1 rounded bg-slate-700 hover:bg-slate-600" onClick={onSignOut}>
+          Sign out
+        </button>
         <div className="relative">
           <button
             className={`relative text-2xl transition-transform ${bellPulse ? 'animate-bounce' : ''}`}
@@ -171,6 +180,7 @@ export function App() {
               )}
             </div>
           )}
+        </div>
         </div>
       </header>
 
