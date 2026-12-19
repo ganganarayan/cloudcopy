@@ -344,13 +344,17 @@ function Accounts({
           <div className="flex gap-2 mb-3">
             <input
               className="flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
-              placeholder="email"
+              placeholder="MEGA email"
+              name="mega-email"
+              autoComplete="off"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
             />
             <input
               className="flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
-              placeholder="password"
+              placeholder="MEGA password"
+              name="mega-password"
+              autoComplete="new-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
