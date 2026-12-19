@@ -116,7 +116,8 @@ log "Installing dependencies and building (this runs on the VM, not your laptop)
 sudo -u "$APP_USER" bash -lc "cd '$APP_DIR' && npm ci && npm run build"
 # tsup bundles the server but does not copy the SQL migrations. The app looks for
 # them next to the built entry, so mirror them there (same as the Docker image).
-sudo -u "$APP_USER" bash -lc "cp -r '$APP_DIR/apps/server/src/db/migrations' '$APP_DIR/apps/server/dist/migrations'"
+# The old copy goes first: cp into a folder that exists would nest it one level down.
+sudo -u "$APP_USER" bash -lc "rm -rf '$APP_DIR/apps/server/dist/migrations' && cp -r '$APP_DIR/apps/server/src/db/migrations' '$APP_DIR/apps/server/dist/migrations'"
 
 # --- database role + db ----------------------------------------------------
 log "Configuring database"
