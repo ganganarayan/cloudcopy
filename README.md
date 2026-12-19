@@ -62,6 +62,7 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 ## Known limits (pragmatic first pass)
 
 - Single-user (no login wall); every request is the local owner.
+- Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none). Folders do not.
 - Folder structure at the destination is flattened (files land in the chosen folder); nested re-creation is a follow-up.
 - Chunk prefetch is sequential (correct + resumable); parallel MEGA prefetch is a throughput optimization for later.
 - MEGA free-tier transfer quotas and Drive's 750 GB/day cap apply — large transfers back off and retry.

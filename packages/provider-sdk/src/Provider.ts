@@ -15,6 +15,8 @@ export interface UploadMeta {
   parentId: string;
   size: number;
   mime?: string;
+  /** Original last-modified time of the source file, to be kept at the destination. */
+  modified?: Date;
 }
 
 export interface UploadSession {
@@ -92,6 +94,8 @@ export interface CloudProvider {
   copy(id: string, newParentId: string): Promise<CloudObject>;
   move(id: string, newParentId: string): Promise<void>;
   rename(id: string, name: string): Promise<void>;
+  /** Set only the last-modified time of an existing object. Content is untouched. */
+  setModified?(id: string, modified: Date): Promise<void>;
   delete(id: string): Promise<void>;
   createFolder(parentId: string | null, name: string): Promise<CloudObject>;
 

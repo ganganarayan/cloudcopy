@@ -44,10 +44,10 @@ export class FakeSourceProvider implements CloudProvider {
   readonly id = 'mega';
   readonly capabilities = NOOP_CAPS;
   readonly deleted: string[] = [];
-  private files = new Map<string, { size: number; seed: number }>();
+  private files = new Map<string, { size: number; seed: number; name: string; modified?: Date }>();
 
-  addFile(id: string, size: number, seed = 7): void {
-    this.files.set(id, { size, seed });
+  addFile(id: string, size: number, seed = 7, modified?: Date, name = `${id}.bin`): void {
+    this.files.set(id, { size, seed, name, modified });
   }
   bytes(id: string): Buffer {
     const f = this.files.get(id)!;
@@ -65,13 +65,13 @@ export class FakeSourceProvider implements CloudProvider {
   }
   listFiles(): Promise<CloudObject[]> {
     return Promise.resolve(
-      [...this.files].map(([id, f]) => ({ id, name: `${id}.bin`, path: `${id}.bin`, isFolder: false, size: f.size })),
+      [...this.files].map(([id, f]) => ({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified })),
     );
   }
   getMetadata(id: string): Promise<CloudObject> {
     const f = this.files.get(id);
     if (!f) return Promise.reject(new ProviderError('not_found', id));
-    return Promise.resolve({ id, name: `${id}.bin`, path: `${id}.bin`, isFolder: false, size: f.size });
+    return Promise.resolve({ id, name: f.name, path: f.name, isFolder: false, size: f.size, modified: f.modified });
   }
   downloadStream(id: string, range?: ByteRange): Promise<Readable> {
     const full = this.bytes(id);
@@ -133,6 +133,7 @@ interface FakeUpload {
   size: number;
   received: Buffer;
   done: boolean;
+  modified: Date;
 }
 
 /**
@@ -143,6 +144,7 @@ export class FakeDestProvider implements CloudProvider {
   readonly id = 'gdrive';
   readonly capabilities = NOOP_CAPS;
   uploads = new Map<string, FakeUpload>();
+  readonly dateFixes: string[] = [];
   private seq = 0;
   failAtOffset: number | null = null; // throws once when a chunk lands at this offset
 
@@ -168,7 +170,9 @@ export class FakeDestProvider implements CloudProvider {
   }
   createUpload(meta: UploadMeta): Promise<UploadSession> {
     const uri = `mem://${++this.seq}`;
-    this.uploads.set(uri, { id: `drive-${this.seq}`, name: meta.name, size: meta.size, received: Buffer.alloc(0), done: false });
+    this.uploads.set(uri, { id: `drive-${this.seq}`, name: meta.name, size: meta.size, received: Buffer.alloc(0), done: false,
+      // Like Drive: no date given means the moment of the copy.
+      modified: meta.modified ?? new Date() });
     return Promise.resolve({ sessionUri: uri });
   }
   uploadChunk(session: UploadSession, buf: Buffer, offset: number, totalSize: number): Promise<ChunkResult> {
@@ -216,6 +220,13 @@ export class FakeDestProvider implements CloudProvider {
   rename(): Promise<void> {
     return Promise.resolve();
   }
+  setModified(id: string, modified: Date): Promise<void> {
+    const u = [...this.uploads.values()].find((x) => x.id === id);
+    if (!u) return Promise.reject(new ProviderError('not_found', id));
+    this.dateFixes.push(id);
+    u.modified = modified;
+    return Promise.resolve();
+  }
   delete(): Promise<void> {
     return Promise.resolve();
   }
@@ -233,6 +244,7 @@ export class FakeDestProvider implements CloudProvider {
       path: u.name,
       isFolder: false,
       size: u.received.length,
+      modified: u.modified,
       checksum: { algorithm: 'md5', value: createHash('md5').update(u.received).digest('hex') },
     };
   }

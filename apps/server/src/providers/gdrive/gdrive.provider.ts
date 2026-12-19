@@ -184,7 +184,12 @@ export class GDriveProvider implements CloudProvider {
         'x-upload-content-length': String(meta.size),
         'x-upload-content-type': meta.mime ?? 'application/octet-stream',
       },
-      body: JSON.stringify({ name: meta.name, parents: [meta.parentId] }),
+      body: JSON.stringify({
+        name: meta.name,
+        parents: [meta.parentId],
+        // Without this Drive stamps the file with the moment of the copy.
+        ...(meta.modified ? { modifiedTime: meta.modified.toISOString() } : {}),
+      }),
     });
     if (!res.ok) throw await driveError(res, 'createUpload');
     const location = res.headers.get('location');
@@ -285,6 +290,15 @@ export class GDriveProvider implements CloudProvider {
       body: JSON.stringify({ name }),
     });
     if (!res.ok) throw await driveError(res, 'rename');
+  }
+
+  async setModified(id: string, modified: Date): Promise<void> {
+    const res = await this.api(`/files/${id}?fields=id&supportsAllDrives=true`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ modifiedTime: modified.toISOString() }),
+    });
+    if (!res.ok) throw await driveError(res, 'setModified');
   }
 
   async delete(id: string): Promise<void> {

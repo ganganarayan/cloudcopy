@@ -41,6 +41,38 @@ interface MegaSession {
   user: string;
 }
 
+const CRC_BYTES = 16;
+
+/**
+ * Original modified time (epoch seconds) from a MEGA fingerprint (node attribute `c`).
+ * Layout, as in the MEGA SDK: base64url( crc[16] | n | n bytes of mtime, little-endian ).
+ * Returns undefined when the fingerprint is missing, damaged or holds no usable date.
+ */
+export function fingerprintMtime(fingerprint: unknown): number | undefined {
+  if (typeof fingerprint !== 'string') return undefined;
+  const buf = Buffer.from(fingerprint, 'base64url');
+  const n = buf[CRC_BYTES];
+  // 5 bytes reach far beyond the year 9999; longer values are negative or garbage.
+  if (n === undefined || n < 1 || n > 5 || buf.length < CRC_BYTES + 1 + n) return undefined;
+  return usableSeconds(buf.readUIntLE(CRC_BYTES + 1, n));
+}
+
+const MAX_SECONDS = Date.UTC(9999, 11, 31) / 1000;
+
+function usableSeconds(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= MAX_SECONDS ? v : undefined;
+}
+
+/**
+ * The file's own modified time: fingerprint first, then the numeric `t` attribute
+ * older MEGA clients wrote, and only then `timestamp`, which is the upload time.
+ */
+export function originalModified(f: Pick<File, 'attributes' | 'timestamp'>): Date | undefined {
+  const at = f.attributes as unknown as { c?: unknown; t?: unknown } | undefined | null;
+  const sec = fingerprintMtime(at?.c) ?? usableSeconds(at?.t) ?? usableSeconds(f.timestamp);
+  return sec === undefined ? undefined : new Date(sec * 1000);
+}
+
 function mapFile(f: File, path?: string): CloudObject {
   return {
     id: f.nodeId ?? '',
@@ -48,7 +80,7 @@ function mapFile(f: File, path?: string): CloudObject {
     path: path ?? f.name ?? '',
     isFolder: f.directory,
     size: f.size ?? 0,
-    modified: f.timestamp ? new Date(f.timestamp * 1000) : undefined,
+    modified: originalModified(f),
     raw: { nodeId: f.nodeId, label: f.label },
   };
 }

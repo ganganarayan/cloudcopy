@@ -91,7 +91,8 @@ describe('transfer engine (fake providers)', () => {
     const source = new FakeSourceProvider();
     const dest = new FakeDestProvider();
     const size = 1_000_000;
-    source.addFile('f1', size, 11);
+    const original = new Date('2019-03-04T05:06:07.000Z');
+    source.addFile('f1', size, 11, original, 'a/b.bin'); // MEGA allows '/' in a name
     const engine = makeEngine(source, dest);
     await engine.start();
     try {
@@ -115,6 +116,9 @@ describe('transfer engine (fake providers)', () => {
       expect(createHash('md5').update(upload.received).digest('hex')).toBe(
         createHash('md5').update(genBytes(size, 11)).digest('hex'),
       );
+      expect(upload.name).toBe('a/b.bin');
+      expect(upload.modified).toEqual(original);
+      expect(dest.dateFixes).toEqual([]); // set with the upload, no extra request
     } finally {
       await engine.stop();
     }
@@ -125,7 +129,8 @@ describe('transfer engine (fake providers)', () => {
     const dest = new FakeDestProvider();
     const size = 800_000;
     const committed = 300_000;
-    source.addFile('f2', size, 22);
+    const original = new Date('2020-01-02T03:04:05.000Z');
+    source.addFile('f2', size, 22, original);
 
     // Simulate a mid-transfer restart: session already has the first `committed` bytes.
     const session = await dest.createUpload({ name: 'f2.bin', parentId: 'dest-root', size });
@@ -178,6 +183,9 @@ describe('transfer engine (fake providers)', () => {
       expect(createHash('md5').update(upload.received).digest('hex')).toBe(
         createHash('md5').update(genBytes(size, 22)).digest('hex'),
       );
+      // The session was opened without a date (older version), so it is corrected at the end.
+      expect(upload.modified).toEqual(original);
+      expect(dest.dateFixes).toEqual([upload.id]);
     } finally {
       await engine.stop();
     }

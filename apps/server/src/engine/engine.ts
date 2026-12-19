@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import pLimit from 'p-limit';
-import { ProviderError, type CloudProvider } from '@cloudcopy/provider-sdk';
+import { ProviderError, type CloudObject, type CloudProvider } from '@cloudcopy/provider-sdk';
 import type { JobMode, JobState } from '@cloudcopy/shared';
 import type { AppConfig } from '../config.js';
 import type { Db } from '../db/client.js';
@@ -401,8 +401,15 @@ export class TransferEngine {
         this.connectAccount(job.destAccountId),
       ]);
 
-      const { session, committedOffset, doneFile } = await this.ensureSession(file, dest, opts.conflictPolicy);
+      // Read fresh from the source so files queued by an older version get their date too.
+      const original = await source.getMetadata(file.sourceNodeId).catch((err: Error) => {
+        this.log.warn('engine', 'source metadata unavailable, original date not known', { err: err.message }, { jobFileId: file.id });
+        return null;
+      });
+
+      const { session, committedOffset, doneFile } = await this.ensureSession(file, dest, opts.conflictPolicy, original);
       if (doneFile) {
+        await this.keepModified(file, dest, doneFile, original?.modified, signal);
         await this.completeFile(file, job.userId, doneFile.id, doneFile.checksum?.value, true);
         await this.maybeDeleteSource(opts, source, file, job.userId);
         return;
@@ -414,6 +421,7 @@ export class TransferEngine {
       let offset = committedOffset;
       let destFileId: string | undefined;
       let destMd5: string | undefined;
+      let destFile: CloudObject | undefined;
       let lastEmit = 0;
       const startedAt = Date.now();
 
@@ -435,6 +443,7 @@ export class TransferEngine {
         this.metrics.transferBytesTotal.inc({ provider: dest.id }, chunk.length);
 
         if (result.done) {
+          destFile = result.file;
           destFileId = result.file.id;
           destMd5 = result.file.checksum?.value;
           await this.addAccountUsage(job.destAccountId, chunk.length);
@@ -474,12 +483,14 @@ export class TransferEngine {
       if (!destFileId) {
         // Zero-byte file or provider finalized without a body — finalize explicitly.
         const finalized = await dest.completeUpload(session);
+        destFile = finalized;
         destFileId = finalized.id;
         destMd5 = finalized.checksum?.value;
       }
 
       const localMd5 = md5?.digest('hex');
       const verified = localMd5 && destMd5 ? localMd5 === destMd5 : true; // size already enforced by Drive
+      if (destFile) await this.keepModified(file, dest, destFile, original?.modified, signal);
       await this.completeFile(file, job.userId, destFileId, localMd5 ?? destMd5, verified);
       await this.maybeDeleteSource(opts, source, file, job.userId);
     } catch (err) {
@@ -556,12 +567,40 @@ export class TransferEngine {
     }
   }
 
+  /**
+   * Make sure the finished file carries the source's original date. Normally the upload
+   * session already set it and this does nothing. It corrects files whose session was
+   * opened without a date (before this was supported) and then resumed.
+   * The upload itself succeeded, so a failure here is logged and does not fail the file.
+   */
+  private async keepModified(
+    file: ClaimedFile,
+    dest: CloudProvider,
+    uploaded: { id: string; modified?: Date },
+    wanted: Date | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!wanted || !dest.setModified) return;
+    if (uploaded.modified && Math.abs(uploaded.modified.getTime() - wanted.getTime()) < 1000) return;
+    try {
+      await withRetry(() => dest.setModified!(uploaded.id, wanted), { signal });
+    } catch (err) {
+      this.log.warn(
+        'engine',
+        'original modified date could not be set',
+        { path: file.sourcePath, destFileId: uploaded.id, wanted: wanted.toISOString(), err: (err as Error).message },
+        { jobId: file.jobId, jobFileId: file.id },
+      );
+    }
+  }
+
   /** Find/probe an existing open session or create a new one. */
   private async ensureSession(
     file: ClaimedFile,
     dest: CloudProvider,
-    conflictPolicy: ConflictPolicy = 'skip',
-  ): Promise<{ session: { sessionUri: string }; committedOffset: number; doneFile?: { id: string; checksum?: { value: string } } }> {
+    conflictPolicy: ConflictPolicy,
+    original: CloudObject | null,
+  ): Promise<{ session: { sessionUri: string }; committedOffset: number; doneFile?: CloudObject }> {
     const existing = await this.db
       .select()
       .from(uploadSessions)
@@ -585,7 +624,8 @@ export class TransferEngine {
       await this.db.update(uploadSessions).set({ state: 'expired' }).where(eq(uploadSessions.id, existing[0].id));
     }
 
-    let name = basename(file.sourcePath);
+    // The source's own name: a name containing '/' would be cut short by basename().
+    let name = original?.name || basename(file.sourcePath);
     const parentId = file.destParentId ?? 'root';
     // Resolve the destination name per the conflict policy at upload time.
     if (conflictPolicy === 'overwrite' || conflictPolicy === 'rename') {
@@ -598,7 +638,7 @@ export class TransferEngine {
         name = uniqueName(name, new Set(existing.map((e) => e.name.toLowerCase())));
       }
     }
-    const session = await dest.createUpload({ name, parentId, size: file.sizeBytes });
+    const session = await dest.createUpload({ name, parentId, size: file.sizeBytes, modified: original?.modified });
     await this.db.insert(uploadSessions).values({
       jobFileId: file.id,
       providerId: dest.id,
