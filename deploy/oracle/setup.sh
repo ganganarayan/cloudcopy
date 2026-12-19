@@ -210,8 +210,8 @@ Still to do (only you can do these):
      subdomain), then re-run this script with DOMAIN=that-host to enable HTTPS.
      No DNS handy? Use <dash-separated-public-ip>.nip.io as a quick start.
 
-  3. Put PUBLIC_URL (https://your-host) and GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
-     into $ENV_FILE, then: systemctl restart cloudcopy
+  3. Open https://your-host, create the super admin, then enter the Google
+     client ID and secret under Settings.
 
   4. In Google Cloud Console, add this redirect URI to your OAuth client:
      https://your-host/api/v1/accounts/gdrive/callback

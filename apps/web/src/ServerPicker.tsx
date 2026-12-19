@@ -2,10 +2,9 @@ import { useEffect, useState } from 'react';
 import { api, type ServerList } from './api.js';
 
 /** Choose which cloud server runs the transfer. Switching opens that server's own copy of the app. */
-export function ServerPicker({ canEdit, onToast }: { canEdit: boolean; onToast: (s: string) => void }) {
+export function ServerPicker({ onSettings }: { onSettings?: () => void }) {
   const [list, setList] = useState<ServerList | null>(null);
   const [missing, setMissing] = useState<string | null>(null);
-  const [url, setUrl] = useState('');
 
   useEffect(() => {
     api.listServers().then(setList).catch(() => {});
@@ -20,18 +19,6 @@ export function ServerPicker({ canEdit, onToast }: { canEdit: boolean; onToast: 
     const server = list.servers.find((s) => s.kind === kind);
     if (server?.url) location.href = server.url;
     else setMissing(kind);
-  };
-
-  const save = async () => {
-    if (!missing) return;
-    try {
-      setList(await api.saveServer(missing, url));
-      setMissing(null);
-      setUrl('');
-      onToast('Server address saved. Choose it again to switch.');
-    } catch (e) {
-      onToast((e as Error).message);
-    }
   };
 
   return (
@@ -61,23 +48,10 @@ export function ServerPicker({ canEdit, onToast }: { canEdit: boolean; onToast: 
           <p>
             {missingServer.label} has no server address yet. Transfers still run on this server.
           </p>
-          {canEdit && (
-            <div className="flex flex-wrap gap-2">
-              <input
-                aria-label={`${missingServer.label} address`}
-                className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded px-2 py-1.5"
-                placeholder="https://"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-              />
-              <button
-                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40"
-                disabled={!url}
-                onClick={save}
-              >
-                Save address
-              </button>
-            </div>
+          {onSettings && (
+            <button className="px-3 py-1.5 rounded bg-slate-700 hover:bg-slate-600" onClick={onSettings}>
+              Add its address in Settings
+            </button>
           )}
         </div>
       )}

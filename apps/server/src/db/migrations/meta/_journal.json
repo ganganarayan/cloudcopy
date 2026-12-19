@@ -43,6 +43,13 @@
       "when": 1797682089443,
       "tag": "0005_signup_pending",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797691248071,
+      "tag": "0006_file_conflict",
+      "breakpoints": true
     }
   ]
 }

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { api, SIGNED_OUT_EVENT, type User } from './api.js';
 import { App } from './App.js';
 import { Landing, SiteFooter } from './Landing.js';
+import { PasswordInput } from './PasswordInput.js';
 
 type Mode = 'setup' | 'login' | 'signup';
 type State = { kind: 'loading' } | { kind: 'error' } | { kind: 'home' } | { kind: Mode } | { kind: 'in'; user: User };
@@ -42,7 +43,14 @@ export function AuthGate() {
     );
   }
   if (state.kind === 'in') {
-    const signOut = () => void api.logout().then(() => setState({ kind: 'home' }), () => setState({ kind: 'error' }));
+    const signOut = () =>
+      void api.logout().then(
+        () => {
+          history.replaceState({}, '', '/');
+          setState({ kind: 'home' });
+        },
+        () => setState({ kind: 'error' }),
+      );
     return <App user={state.user} onSignOut={signOut} />;
   }
   if (state.kind === 'home') return <Landing />;
@@ -154,11 +162,12 @@ function AuthForm({ mode, onDone }: { mode: Mode; onDone: (user: User) => void }
 }
 
 function Field(props: { name: string; label: string; type?: string; autoComplete: string; minLength?: number }) {
-  const { label, ...input } = props;
+  const { label, type, ...rest } = props;
+  const input = { required: true, className: 'w-full bg-slate-800 border border-slate-700 rounded px-2 py-2 text-base', ...rest };
   return (
     <label className="block text-sm space-y-1">
       <span className="text-slate-400">{label}</span>
-      <input required className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-2 text-base" {...input} />
+      {type === 'password' ? <PasswordInput {...input} /> : <input type={type} {...input} />}
     </label>
   );
 }

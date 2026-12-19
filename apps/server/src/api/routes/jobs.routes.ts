@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppContext } from '../server.js';
 import { jobFiles, jobs, providerAccounts } from '../../db/schema.js';
@@ -55,7 +55,13 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       .where(eq(jobs.userId, req.user.id))
       .orderBy(desc(jobs.createdAt))
       .limit(100);
-    return { jobs: rows.map(jobSummary) };
+    const waiting = await ctx.db
+      .select({ jobId: jobFiles.jobId, n: sql<number>`count(*)::int` })
+      .from(jobFiles)
+      .where(and(inArray(jobFiles.jobId, rows.map((j) => j.id)), eq(jobFiles.conflict, true), eq(jobFiles.state, 'pending')))
+      .groupBy(jobFiles.jobId);
+    const conflicts = new Map(waiting.map((w) => [w.jobId, w.n]));
+    return { jobs: rows.map((j) => ({ ...jobSummary(j), conflicts: conflicts.get(j.id) ?? 0 })) };
   });
 
   app.get('/jobs/:id', async (req, reply) => {
@@ -72,7 +78,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       .select()
       .from(jobFiles)
       .where(eq(jobFiles.jobId, id))
-      .orderBy(jobFiles.sourcePath)
+      .orderBy(desc(jobFiles.conflict), jobFiles.sourcePath)
       .limit(2000);
     return {
       files: rows.map((f) => ({
@@ -80,6 +86,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
         path: f.sourcePath,
         state: f.state,
         paused: f.paused,
+        conflict: f.conflict && f.state === 'pending',
         size: f.sizeBytes,
         committedOffset: f.committedOffset,
         attempt: f.attempt,
@@ -87,6 +94,14 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
         error: f.error,
       })),
     };
+  });
+
+  // Files that already exist, in a job set to "ask me": one of them, or all that wait.
+  app.post('/jobs/:id/conflicts', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = z.object({ action: z.enum(['skip', 'replace', 'rename']), fileId: z.string().uuid().optional() }).parse(req.body);
+    if (!(await ownJob(req.user.id, id))) return reply.status(404).send(notFound);
+    return { resolved: await ctx.engine.resolveConflicts(id, body.action, body.fileId) };
   });
 
   // Job-level (global) controls.

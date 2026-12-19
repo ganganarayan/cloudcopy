@@ -2,7 +2,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import EmbeddedPostgres from 'embedded-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { eq, sql } from 'drizzle-orm';
@@ -15,6 +15,7 @@ import { LogService } from '../src/services/log.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { FlagsService } from '../src/services/flags.service.js';
 import { ProviderAccountService } from '../src/services/provider-account.service.js';
+import { SettingsService } from '../src/services/settings.service.js';
 import { AuthService } from '../src/services/auth.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
@@ -79,7 +80,7 @@ beforeAll(async () => {
     config, db: handle.db, log, events, flags: new FlagsService(handle.db), metrics,
     accounts: new ProviderAccountService(config, handle.db),
     engine: new TransferEngine(config, handle.db, log, events, bus, metrics),
-    bus, auth,
+    bus, auth, settings: new SettingsService(config, handle.db),
   });
 });
 
@@ -99,7 +100,7 @@ const get = (url: string, c?: string) =>
 
 describe('super admin and logins', () => {
   it('closes every data route to strangers', async () => {
-    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/servers', '/users/pending', '/ws']) {
+    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/servers', '/settings', '/users/pending', '/ws']) {
       expect((await get(url)).statusCode, url).toBe(401);
     }
     expect((await get('/accounts', 'cc_session=made-up')).statusCode).toBe(401);
@@ -192,7 +193,50 @@ describe('super admin and logins', () => {
     const theirs = String(login.headers['set-cookie']).split(';')[0]!;
     expect((await get('/accounts', theirs)).json()).toEqual({ accounts: [] });
     expect((await get('/users/pending', theirs)).statusCode).toBe(403);
+    expect((await get('/settings', theirs)).json()).toMatchObject({ google: null, limits: null });
+    for (const url of ['/settings/google', '/settings/limits']) {
+      expect((await app.inject({ method: 'PUT', url: `/api/v1${url}`, headers: { cookie: theirs }, payload: {} })).statusCode, url).toBe(403);
+    }
     expect((await app.inject({ method: 'PUT', url: '/api/v1/servers/google', headers: { cookie: theirs }, payload: { url: 'https://x.example' } })).statusCode).toBe(403);
+  });
+
+  it('keeps Google keys and limits from Settings, encrypted, and never shows the secret', async () => {
+    const put = (url: string, payload: object) => app.inject({ method: 'PUT', url: `/api/v1${url}`, headers: { cookie }, payload });
+    const google = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ error: 'invalid_grant' }, { status: 400 }));
+    const clientId = '123-abc.apps.googleusercontent.com';
+    const secret = `GOCSPX-${randomBytes(12).toString('hex')}WXYZ`;
+    try {
+      expect((await get('/accounts/gdrive/connect', cookie)).json().message).toContain('Settings');
+      expect((await put('/settings/google', { clientId })).statusCode).toBe(400); // no secret yet
+      expect((await put('/settings/google', { clientId: 'nope', clientSecret: secret })).statusCode).toBe(400);
+
+      const saved = await put('/settings/google', { clientId, clientSecret: secret });
+      expect(saved.json().check).toBe('ok');
+      expect(saved.json().google.secretMask).toBe(`GOCS${'\u2022'.repeat(8)}WXYZ`);
+      expect(saved.body).not.toContain(secret);
+      expect((await get('/settings', cookie)).body).not.toContain(secret);
+      const rows = await handle.db.execute(sql`SELECT value::text AS v FROM settings`);
+      expect(JSON.stringify(rows.rows)).not.toContain(secret);
+      expect((await get('/accounts/gdrive/connect', cookie)).json().url).toContain(clientId); // at once, no restart
+
+      expect((await put('/settings/google', { clientId })).statusCode).toBe(200); // secret kept
+      expect((await put('/settings/google', { clientId: `9${clientId}` })).statusCode).toBe(400); // another client needs its own
+    } finally {
+      google.mockRestore();
+    }
+
+    expect((await put('/settings/limits', { maxFiles: 99, dailyCapGb: 730 })).statusCode).toBe(400);
+    expect((await put('/settings/limits', { maxFiles: 7, dailyCapGb: 500 })).statusCode).toBe(200);
+    expect((await put('/settings/transfer-defaults', { conflictPolicy: 'ask', operation: 'move' })).statusCode).toBe(200);
+    expect((await get('/settings', cookie)).json().transferDefaults).toMatchObject({ conflictPolicy: 'ask', operation: 'copy' });
+
+    const env = (key: string) => loadConfig({ DATABASE_URL: config.DATABASE_URL, CREDENTIALS_KEY: key } as NodeJS.ProcessEnv);
+    const restarted = env(config.CREDENTIALS_KEY);
+    expect(await new SettingsService(restarted, handle.db).load()).toBeNull();
+    expect(restarted.GOOGLE_CLIENT_SECRET).toBe(secret);
+    expect(restarted.engine).toMatchObject({ maxFiles: 7, destDailyCapBytes: 500e9 });
+    // A changed encryption key must not stop the server from starting.
+    expect(await new SettingsService(env(randomBytes(32).toString('base64')), handle.db).load()).toContain('enter it again');
   });
 
   it('keeps the addresses of the transfer servers, as bare https origins', async () => {

@@ -1,0 +1,1 @@
+ALTER TABLE "job_files" ADD COLUMN "conflict" boolean DEFAULT false NOT NULL;

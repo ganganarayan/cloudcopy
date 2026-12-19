@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { ConflictPolicy, TransferOptions } from './api.js';
 
 const PRESETS: Record<string, string[]> = {
@@ -9,12 +9,18 @@ const PRESETS: Record<string, string[]> = {
   Archives: ['zip', 'rar', '7z', 'tar', 'gz'],
 };
 
-const CONFLICT_LABELS: Record<ConflictPolicy, string> = {
-  skip: 'Skip if it already exists',
-  skip_if_same_size: 'Skip only if same size',
-  overwrite: 'Overwrite existing (old copy goes to trash)',
-  rename: 'Keep both (rename)',
-};
+const CONFLICTS: { id: ConflictPolicy; label: string; text: string }[] = [
+  { id: 'skip', label: 'Skip', text: 'Keep the file in Drive. Do not copy this one.' },
+  { id: 'skip_if_same_size', label: 'Skip if the size matches', text: 'Copy it only when the sizes differ. Both are then kept.' },
+  {
+    id: 'replace_older',
+    label: 'Update older files',
+    text: 'Compare size and date. Skip what is up to date, replace it if the MEGA file is newer, otherwise keep both.',
+  },
+  { id: 'overwrite', label: 'Replace', text: 'Always copy. The old file goes to the Drive bin.' },
+  { id: 'rename', label: 'Keep both', text: 'Copy with a new name, like file (1).pdf.' },
+  { id: 'ask', label: 'Ask me', text: 'Copy everything else, and let me choose for each file that exists.' },
+];
 
 const csv = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
 const mb = (bytes?: number) => (bytes != null ? String(Math.round(bytes / (1024 * 1024))) : '');
@@ -22,11 +28,15 @@ const mb = (bytes?: number) => (bytes != null ? String(Math.round(bytes / (1024 
 export function TransferOptionsPanel({
   value,
   onChange,
+  canMove = true,
 }: {
   value: TransferOptions;
   onChange: (o: TransferOptions) => void;
+  /** Off for saved defaults: moving deletes originals, so it is chosen each time. */
+  canMove?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const group = useId();
   const set = (patch: Partial<TransferOptions>) => onChange({ ...value, ...patch });
 
   const activePreset = (exts: string[]) => exts.every((e) => value.includeExtensions.includes(e));
@@ -38,7 +48,6 @@ export function TransferOptionsPanel({
   };
 
   const summary = [
-    CONFLICT_LABELS[value.conflictPolicy],
     value.includeExtensions.length ? `${value.includeExtensions.length} type(s)` : null,
     value.skipEmpty ? 'no empty' : null,
     value.minSizeBytes ? `≥${mb(value.minSizeBytes)}MB` : null,
@@ -46,56 +55,71 @@ export function TransferOptionsPanel({
     value.recurse ? null : 'top-level only',
   ]
     .filter(Boolean)
-    .join(' · ');
+    .join(' · ') || 'All files';
 
   return (
-    <div className="border border-slate-700 rounded-lg bg-slate-900/40 text-sm">
-      <button className="w-full flex items-center justify-between px-3 py-2" onClick={() => setOpen((o) => !o)}>
-        <span className="font-medium">Transfer options</span>
+    <div className="space-y-4 text-sm">
+      <fieldset>
+        <legend className="font-medium mb-2">If a file already exists in Drive</legend>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {CONFLICTS.map((c) => (
+            <label
+              key={c.id}
+              className={`flex gap-2.5 rounded-lg border p-3 cursor-pointer ${
+                value.conflictPolicy === c.id ? 'border-sky-500 bg-sky-950/40' : 'border-slate-700 hover:bg-slate-800/60'
+              }`}
+            >
+              <input
+                type="radio"
+                className="mt-0.5 shrink-0 self-start"
+                name={group}
+                checked={value.conflictPolicy === c.id}
+                onChange={() => set({ conflictPolicy: c.id })}
+              />
+              <span>
+                <span className="block font-medium">{c.label}</span>
+                <span className="block text-slate-400">{c.text}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+
+      {canMove && (
+        <fieldset>
+          <legend className="font-medium mb-2">Originals in MEGA</legend>
+          <div className="flex flex-wrap gap-2">
+            {(['copy', 'move'] as const).map((op) => (
+              <button
+                key={op}
+                type="button"
+                aria-pressed={value.operation === op}
+                onClick={() => set({ operation: op })}
+                className={`px-3 py-1.5 rounded border ${
+                  value.operation === op ? 'bg-sky-600 border-sky-500' : 'bg-slate-800 border-slate-700'
+                }`}
+              >
+                {op === 'copy' ? 'Keep (copy)' : 'Delete after copying (move)'}
+              </button>
+            ))}
+          </div>
+          {value.operation === 'move' && (
+            <p className="mt-2 text-red-300 bg-red-950/40 border border-red-900 rounded px-3 py-2">
+              Each original is deleted from MEGA once its copy has been checked. This cannot be undone.
+            </p>
+          )}
+        </fieldset>
+      )}
+
+    <div className="border border-slate-700 rounded-lg bg-slate-900/40">
+      <button type="button" aria-expanded={open} className="w-full flex items-center justify-between px-3 py-2" onClick={() => setOpen((o) => !o)}>
+        <span className="font-medium">Which files to copy</span>
         <span className="text-slate-400 text-xs truncate ml-3 max-w-[60%]">{summary}</span>
         <span className="ml-2 text-slate-500">{open ? '▲' : '▼'}</span>
       </button>
 
       {open && (
         <div className="px-3 pb-3 space-y-4 border-t border-slate-800 pt-3">
-          <div>
-            <div className="text-xs uppercase text-slate-500 mb-1">Operation</div>
-            <div className="flex gap-2">
-              {(['copy', 'move'] as const).map((op) => (
-                <button
-                  key={op}
-                  onClick={() => set({ operation: op })}
-                  className={`px-3 py-1.5 rounded border capitalize ${
-                    value.operation === op ? 'bg-sky-600 border-sky-500' : 'bg-slate-800 border-slate-700'
-                  }`}
-                >
-                  {op}
-                </button>
-              ))}
-            </div>
-            {value.operation === 'move' && (
-              <div className="mt-2 text-xs text-red-300 bg-red-950/40 border border-red-900 rounded px-2 py-1.5">
-                ⚠ Move deletes each source file from MEGA <b>after</b> it is transferred and verified.
-                This is permanent. Requires delete permission on the source account.
-              </div>
-            )}
-          </div>
-
-          <div>
-            <div className="text-xs uppercase text-slate-500 mb-1">If a file already exists</div>
-            <select
-              className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5"
-              value={value.conflictPolicy}
-              onChange={(e) => set({ conflictPolicy: e.target.value as ConflictPolicy })}
-            >
-              {(Object.keys(CONFLICT_LABELS) as ConflictPolicy[]).map((k) => (
-                <option key={k} value={k}>
-                  {CONFLICT_LABELS[k]}
-                </option>
-              ))}
-            </select>
-          </div>
-
           <div>
             <div className="text-xs uppercase text-slate-500 mb-1">File types (leave empty for all)</div>
             <div className="flex flex-wrap gap-1.5 mb-2">
@@ -181,6 +205,7 @@ export function TransferOptionsPanel({
           </div>
         </div>
       )}
+    </div>
     </div>
   );
 }

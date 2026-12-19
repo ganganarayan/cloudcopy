@@ -15,7 +15,7 @@ import type { ProgressBus } from '../realtime/bus.js';
 import { withRetry } from './retry.js';
 import { scanSelection, type ScannedFile, type SelectionEntry } from './scan.js';
 import { parseTransferOptions, type TransferOptions } from './options.js';
-import { basename, filterReason } from './filter.js';
+import { basename, filterReason, uniqueName } from './filter.js';
 import { planFolder, type PlannedFile } from './conflicts.js';
 import { DestFolders } from './folders.js';
 
@@ -228,8 +228,10 @@ export class TransferEngine {
     await this.db.transaction(async (tx) => {
       for (let i = 0; i < planned.length; i += INSERT_BATCH) {
         await tx.insert(jobFiles).values(
-          planned.slice(i, i + INSERT_BATCH).map(({ file: f, destName, replaces, skipReason }) => ({
+          planned.slice(i, i + INSERT_BATCH).map(({ file: f, destName, replaces, skipReason, conflict = false }) => ({
             jobId,
+            conflict,
+            paused: conflict,
             state: skipReason ? ('skipped' as const) : ('pending' as const),
             sourceNodeId: f.sourceNodeId,
             sourcePath: f.sourcePath,
@@ -396,7 +398,7 @@ export class TransferEngine {
   }
 
   async resumeFile(fileId: string): Promise<void> {
-    await this.db.update(jobFiles).set({ paused: false, updatedAt: new Date() }).where(eq(jobFiles.id, fileId));
+    await this.db.update(jobFiles).set({ paused: false, updatedAt: new Date() }).where(and(eq(jobFiles.id, fileId), eq(jobFiles.conflict, false)));
     void this.pump();
   }
 
@@ -412,6 +414,77 @@ export class TransferEngine {
       this.bus.publish({ t: 'file.state', jobId: row.jobId, fileId, state: 'cancelled', attempt: 0 });
       await this.maybeFinishJob(row.jobId, row.userId);
     }
+  }
+
+  /** Carry out the user's choice for one file that already exists, or for all that still wait. */
+  async resolveConflicts(jobId: string, action: 'skip' | 'replace' | 'rename', fileId?: string): Promise<number> {
+    const waiting = and(
+      eq(jobFiles.jobId, jobId),
+      eq(jobFiles.conflict, true),
+      eq(jobFiles.state, 'pending'),
+      fileId ? eq(jobFiles.id, fileId) : undefined,
+    );
+    const job = await this.getJob(jobId);
+    if (!job) return 0;
+    const now = new Date();
+
+    if (action === 'skip') {
+      const n = await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .update(jobFiles)
+          .set({ state: 'skipped', conflict: false, paused: false, error: 'already exists', finishedAt: now, updatedAt: now })
+          .where(waiting)
+          .returning({ size: jobFiles.sizeBytes });
+        const bytes = rows.reduce((a, r) => a + r.size, 0);
+        await tx
+          .update(jobs)
+          .set({
+            totalFiles: sql`${jobs.totalFiles} - ${rows.length}::int`,
+            totalBytes: sql`${jobs.totalBytes} - ${bytes}::bigint`,
+            skippedFiles: sql`${jobs.skippedFiles} + ${rows.length}::int`,
+            updatedAt: now,
+          })
+          .where(eq(jobs.id, jobId));
+        return rows.length;
+      });
+      if (n > 0) await this.maybeFinishJob(jobId, job.userId);
+      return n;
+    }
+
+    const go = { conflict: false, paused: false, updatedAt: now };
+    let n = 0;
+    if (action === 'replace') {
+      n = (await this.db.update(jobFiles).set(go).where(waiting).returning({ id: jobFiles.id })).length;
+    } else {
+      const rows = await this.db.select().from(jobFiles).where(waiting).orderBy(jobFiles.sourcePath);
+      const dest = rows.length > 0 ? await this.connectAccount(job.destAccountId) : null;
+      const takenIn = new Map<string, Set<string>>();
+      for (const f of rows) {
+        const dirs = f.destDirs ?? [];
+        const key = JSON.stringify(dirs);
+        let taken = takenIn.get(key);
+        if (!taken) {
+          const folderId = await this.folders.find(dest!, job.destAccountId, job.destFolderId, dirs);
+          const there = folderId ? await withRetry(() => dest!.listFiles(folderId)) : [];
+          const coming = await this.db
+            .select({ name: jobFiles.destName })
+            .from(jobFiles)
+            .where(and(eq(jobFiles.jobId, jobId), sql`${jobFiles.destDirs} = ${key}::jsonb`));
+          taken = new Set([...there, ...coming].map((e) => (e.name ?? '').toLowerCase()));
+          takenIn.set(key, taken);
+        }
+        const destName = uniqueName(f.destName ?? f.sourcePath.split('/').pop()!, taken);
+        taken.add(destName.toLowerCase());
+        const done = await this.db
+          .update(jobFiles)
+          .set({ ...go, destName, replaces: null })
+          .where(and(eq(jobFiles.id, f.id), eq(jobFiles.conflict, true)))
+          .returning({ id: jobFiles.id });
+        n += done.length;
+      }
+    }
+    void this.pump();
+    return n;
   }
 
   private async fileRow(fileId: string): Promise<{ jobId: string; userId: string } | null> {
@@ -448,6 +521,7 @@ export class TransferEngine {
             WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now() AND uploaded_24h > 0`,
       )
       .catch(() => undefined);
+    this.limit.concurrency = this.config.engine.maxFiles; // can be changed in Settings
     while (this.running && this.active.size < this.config.engine.maxFiles && Date.now() >= this.holdUntil) {
       const file = await this.claimNextFile();
       if (!file) break;

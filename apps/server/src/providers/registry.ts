@@ -19,7 +19,7 @@ export interface IProviderRegistry {
 
 export function googleOAuthConfig(config: AppConfig): GoogleOAuthConfig {
   if (!config.GOOGLE_CLIENT_ID || !config.GOOGLE_CLIENT_SECRET) {
-    throw new Error('GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured');
+    throw new Error('Google Drive is not set up yet. The super admin can add the Google client ID and secret in Settings.');
   }
   const base = config.PUBLIC_URL ?? `http://localhost:${config.PORT}`;
   return {

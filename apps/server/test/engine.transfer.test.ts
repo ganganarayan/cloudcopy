@@ -191,6 +191,48 @@ describe('transfer engine (fake providers)', () => {
     }
   });
 
+  it('ask: copies the rest, then does what the user chooses for each file', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    const names = ['new', 'skip', 'replace', 'both'];
+    names.forEach((n, i) => {
+      source.addFile(`ask-${n}`, 1000, i, undefined, `${n}.bin`);
+      if (n !== 'new') dest.addExisting(`old-${n}`, 'dest-root', `${n}.bin`, 10);
+    });
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      const jobId = await engine.createJob({
+        userId,
+        name: 'ask',
+        sourceAccountId,
+        destAccountId,
+        destFolderId: 'dest-root',
+        options: { conflictPolicy: 'ask' },
+        sourceSelection: names.map((n) => ({ nodeId: `ask-${n}`, path: `${n}.bin`, isFolder: false })),
+      });
+      const files = () => handle.db.select().from(jobFiles).where(eq(jobFiles.jobId, jobId));
+      const find = async (n: string) => (await files()).find((f) => f.sourceNodeId === `ask-${n}`);
+      await poll(() => find('new'), (f) => f?.state === 'completed');
+      expect((await files()).filter((f) => f.conflict && f.state === 'pending').length).toBe(3);
+      await engine.resumeFile((await find('skip'))!.id); // "resume" is not an answer
+      expect((await find('skip'))!.paused).toBe(true);
+      expect(await jobState(jobId)).toBe('running');
+
+      expect(await engine.resolveConflicts(jobId, 'replace', (await find('replace'))!.id)).toBe(1);
+      expect(await engine.resolveConflicts(jobId, 'rename', (await find('both'))!.id)).toBe(1);
+      expect(await engine.resolveConflicts(jobId, 'skip')).toBe(1);
+      await poll(() => jobState(jobId), (s) => s === 'completed' || s === 'failed');
+      expect(await jobState(jobId)).toBe('completed');
+      expect(dest.tree('dest-root')).toEqual(['both (1).bin', 'both.bin', 'new.bin', 'replace.bin', 'skip.bin']);
+      expect(dest.trashed).toEqual(['old-replace']);
+      const [job] = await handle.db.select().from(jobs).where(eq(jobs.id, jobId));
+      expect(job).toMatchObject({ totalFiles: 3, totalBytes: 3000, skippedFiles: 1, completedFiles: 3 });
+    } finally {
+      await engine.stop();
+    }
+  });
+
   it('move mode deletes the source after a verified transfer', async () => {
     const source = new FakeSourceProvider();
     const dest = new FakeDestProvider();

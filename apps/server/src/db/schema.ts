@@ -365,6 +365,8 @@ export const jobFiles = pgTable(
     state: fileStateEnum('state').notNull().default('pending'),
     /** Per-file (selective) pause. A paused file is not claimed even when its job runs. */
     paused: boolean('paused').notNull().default(false),
+    /** Same name at the destination and the user chose "ask me". Stays paused until they decide. */
+    conflict: boolean('conflict').notNull().default(false),
     sourceNodeId: text('source_node_id').notNull(),
     sourcePath: text('source_path').notNull(),
     destParentId: text('dest_parent_id'),

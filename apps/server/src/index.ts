@@ -7,6 +7,7 @@ import { LogService } from './services/log.service.js';
 import { EventService } from './services/event.service.js';
 import { FlagsService } from './services/flags.service.js';
 import { ProviderAccountService } from './services/provider-account.service.js';
+import { SettingsService } from './services/settings.service.js';
 import { AuthService } from './services/auth.service.js';
 import { createMetrics } from './observability/metrics.js';
 import { ProviderRegistry } from './providers/registry.js';
@@ -31,6 +32,11 @@ try {
     });
   }
 
+  // Before anything that reads the config: saved settings win over environment variables.
+  const settings = new SettingsService(config, db);
+  const settingsWarning = await settings.load();
+  if (settingsWarning) log.warn('system', settingsWarning);
+
   const events = new EventService(db);
   const flags = new FlagsService(db);
   const metrics = createMetrics();
@@ -52,7 +58,7 @@ try {
     }
   });
 
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth });
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings });
   await engine.start();
   await app.listen({ host: config.HOST, port: config.PORT });
   log.info('system', 'server listening', { host: config.HOST, port: config.PORT });

@@ -26,11 +26,14 @@ export interface Job {
   completedFiles: number;
   failedFiles: number;
   skippedFiles: number;
+  /** Files that already exist and wait for the user's choice. */
+  conflicts: number;
   createdAt: string;
   error: string | null;
 }
 
-export type ConflictPolicy = 'skip' | 'skip_if_same_size' | 'overwrite' | 'rename';
+export type ConflictPolicy = 'skip' | 'skip_if_same_size' | 'replace_older' | 'overwrite' | 'rename' | 'ask';
+export type ConflictAction = 'skip' | 'replace' | 'rename';
 export type Operation = 'copy' | 'move';
 
 export interface TransferOptions {
@@ -62,6 +65,7 @@ export interface JobFile {
   path: string;
   state: string;
   paused: boolean;
+  conflict: boolean;
   size: number;
   committedOffset: number;
   attempt: number;
@@ -81,6 +85,14 @@ export interface PendingUser {
   email: string;
   displayName: string | null;
 }
+
+export interface Settings {
+  transferDefaults: TransferOptions;
+  /** Only for the super admin. The secret itself never leaves the server. */
+  google: { clientId: string; secretMask: string | null; redirectUri: string } | null;
+  limits: { maxFiles: number; dailyCapGb: number; maxFilesAllowed: number } | null;
+}
+export type GoogleCheck = 'ok' | 'rejected' | 'redirect' | 'unknown';
 
 export interface ServerList {
   /** The cloud this copy of the app runs on, when it is one of the known ones. */
@@ -109,7 +121,29 @@ const postJson = (path: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
+const putJson = (path: string, body: unknown) =>
+  fetch(`${base}${path}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
 export const api = {
+  settings: () => fetch(`${base}/settings`).then((r) => json<Settings>(r)),
+  saveGoogle: (clientId: string, clientSecret?: string) =>
+    putJson('/settings/google', { clientId, clientSecret }).then((r) =>
+      json<{ google: NonNullable<Settings['google']>; check: GoogleCheck }>(r),
+    ),
+  saveLimits: (maxFiles: number, dailyCapGb: number) =>
+    putJson('/settings/limits', { maxFiles, dailyCapGb })
+      .then((r) => json<{ limits: NonNullable<Settings['limits']> }>(r))
+      .then((d) => d.limits),
+  saveTransferDefaults: (options: TransferOptions) =>
+    putJson('/settings/transfer-defaults', options)
+      .then((r) => json<{ transferDefaults: TransferOptions }>(r))
+      .then((d) => d.transferDefaults),
+  resolveConflicts: (jobId: string, action: ConflictAction, fileId?: string) =>
+    postJson(`/jobs/${jobId}/conflicts`, { action, fileId }).then((r) => json<{ resolved: number }>(r)),
   authState: () => fetch(`${base}/auth/state`).then((r) => json<{ user: User | null; needsSetup: boolean }>(r)),
   login: (input: { email: string; password: string }) =>
     postJson('/auth/login', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
@@ -123,11 +157,7 @@ export const api = {
   logout: () => fetch(`${base}/auth/logout`, { method: 'POST' }).then((r) => json(r)),
   listServers: () => fetch(`${base}/servers`).then((r) => json<ServerList>(r)),
   saveServer: (kind: string, url: string) =>
-    fetch(`${base}/servers/${kind}`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url }),
-    }).then((r) => json<ServerList>(r)),
+    putJson(`/servers/${kind}`, { url }).then((r) => json<ServerList>(r)),
   listAccounts: () => fetch(`${base}/accounts`).then((r) => json<{ accounts: Account[] }>(r)).then((d) => d.accounts),
   addMega: (email: string, password: string, label = '') =>
     fetch(`${base}/accounts/mega`, {
@@ -171,6 +201,12 @@ export const api = {
   fileAction: (jobId: string, fileId: string, action: 'pause' | 'resume' | 'cancel') =>
     fetch(`${base}/jobs/${jobId}/files/${fileId}/${action}`, { method: 'POST' }).then((r) => json(r)),
 };
+
+/** DD-MM-YYYY HH:MM in Indian time, whatever the browser's own locale is. */
+export function formatIST(iso: string): string {
+  const t = new Date(new Date(iso).getTime() + 330 * 60_000).toISOString();
+  return `${t.slice(8, 10)}-${t.slice(5, 7)}-${t.slice(0, 4)} ${t.slice(11, 16)}`;
+}
 
 export function formatBytes(n: number): string {
   if (!n) return '0 B';

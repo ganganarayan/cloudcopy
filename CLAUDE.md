@@ -76,7 +76,13 @@ All user- and tenant-scoped configuration (SMTP and email keys, API keys,
 sheets, schedules) lives in the app's own settings UI and its tenant config
 table. Environment variables are only for platform infrastructure. A cloud
 session has no .env and does not need one: do not ask for keys, and do not add
-an env var for something the settings UI owns.
+an env var for something the settings UI owns. Never tell the owner to use SSH, a
+command or host variables to enter a key: it goes into Settings.
+
+- A saved secret shows its first 4 and last 4 characters (only dots when it is
+  shorter than 16). It is stored encrypted and never sent to the browser in full.
+- Every password or secret field has an eye button (PasswordInput in apps/web).
+- Settings work at once, without a restart.
 
 ### Writing
 

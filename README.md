@@ -23,12 +23,14 @@ Prefer your own Postgres? Set `DATABASE_URL` and `CREDENTIALS_KEY` (see `.env.ex
 2. OAuth consent screen: External, add your email as a test user.
 3. Create an **OAuth client ID** (Web application) with redirect URI
    `http://localhost:8080/api/v1/accounts/gdrive/callback`.
-4. Put the id/secret in `.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) and restart `npm run dev`.
+4. Enter the id and secret in the app, under **Settings**. They are stored encrypted and work at once.
 
 ## What works today
 
 - MEGA (session-only auth — password never stored) and Google Drive (OAuth, resumable uploads) provider adapters.
 - Streaming transfer engine: bounded chunks, per-chunk checkpoints, **resume after restart** from `committed_offset`, exponential-backoff retries, MEGA→Drive md5 verification.
+- Settings page: Google client ID and secret (encrypted, shown as first and last 4 characters), transfer defaults, files at once, daily upload limit, other servers.
+- If a file already exists: skip, skip if the size matches, update older files, replace, keep both, or ask for each file.
 - Dual-pane browser UI, live progress over WebSocket, pause/resume/cancel/retry, notification bell.
 - REST API + OpenAPI at `/api/docs`, Prometheus `/metrics`, `/healthz`.
 
@@ -48,7 +50,7 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 
 ## Deploy (Railway)
 
-`Dockerfile` + `railway.toml` build a single service that serves the API and the built web app on one origin. Add a Railway **PostgreSQL** plugin (injects `DATABASE_URL`) and set `CREDENTIALS_KEY`, `PUBLIC_URL`, `GOOGLE_CLIENT_ID/SECRET`. For "runs while my PC is off", use a paid always-on service.
+`Dockerfile` + `railway.toml` build a single service that serves the API and the built web app on one origin. Add a Railway **PostgreSQL** plugin (injects `DATABASE_URL`) and set `CREDENTIALS_KEY`, `PUBLIC_URL`. The Google client ID and secret go into the app's Settings page. For "runs while my PC is off", use a paid always-on service.
 
 ## Monorepo
 

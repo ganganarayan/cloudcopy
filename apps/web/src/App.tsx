@@ -4,7 +4,9 @@ import {
   connectWs,
   defaultTransferOptions,
   formatBytes,
+  formatIST,
   type Account,
+  type ConflictAction,
   type Job,
   type JobFile,
   type TransferOptions,
@@ -12,6 +14,8 @@ import {
 } from './api.js';
 import { FolderPane, type Selected } from './FolderPane.js';
 import { AccessRequests } from './AccessRequests.js';
+import { PasswordInput } from './PasswordInput.js';
+import { SettingsPage } from './SettingsPage.js';
 import { ServerPicker } from './ServerPicker.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -23,6 +27,9 @@ export interface FileProgress {
   bps: number;
   etaSec: number | null;
 }
+
+type Page = 'transfers' | 'settings';
+const pageFromUrl = (): Page => (location.pathname === '/settings' ? 'settings' : 'transfers');
 
 export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -40,6 +47,18 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
   const [options, setOptions] = useState<TransferOptions>(defaultTransferOptions);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [page, setPage] = useState<Page>(pageFromUrl);
+  const goTo = (p: Page) => {
+    history.pushState({}, '', p === 'settings' ? '/settings' : '/');
+    setPage(p);
+  };
+
+  useEffect(() => {
+    const onBack = () => setPage(pageFromUrl());
+    window.addEventListener('popstate', onBack);
+    api.settings().then((s) => setOptions(s.transferDefaults)).catch(() => {});
+    return () => window.removeEventListener('popstate', onBack);
+  }, []);
 
   const refreshAccounts = useCallback(() => api.listAccounts().then(setAccounts).catch(() => {}), []);
   const refreshJobs = useCallback(() => api.listJobs().then(setJobs).catch(() => {}), []);
@@ -140,10 +159,22 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
 
   return (
     <div className="min-h-screen">
-      <header className="flex items-center justify-between px-6 py-3 border-b border-slate-800 sticky top-0 bg-[#0b0f17]/90 backdrop-blur z-10">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-6 py-3 border-b border-slate-800 sticky top-0 bg-[#0b0f17]/90 backdrop-blur z-10">
         <h1 className="text-lg font-semibold flex items-center gap-2">
           <span>☁️</span> Cloud Copy
         </h1>
+        <nav className="flex gap-1 text-sm sm:mr-auto">
+          {(['transfers', 'settings'] as const).map((p) => (
+            <button
+              key={p}
+              aria-current={page === p ? 'page' : undefined}
+              className={`px-3 py-1.5 rounded-lg capitalize ${page === p ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              onClick={() => goTo(p)}
+            >
+              {p}
+            </button>
+          ))}
+        </nav>
         <div className="flex items-center gap-4">
         <div className="text-sm text-right hidden sm:block">
           <div>{user.displayName ?? user.email}</div>
@@ -176,7 +207,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
                 notifications.map((n) => (
                   <div key={n.id} className="px-3 py-2 border-b border-slate-800 last:border-0">
                     <div className="font-medium">{n.type}</div>
-                    <div className="text-slate-500 text-xs">{new Date(n.at).toLocaleTimeString()}</div>
+                    <div className="text-slate-500 text-xs">{formatIST(n.at)}</div>
                   </div>
                 ))
               )}
@@ -187,7 +218,12 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
       </header>
 
       <main className="max-w-6xl mx-auto p-6 space-y-8">
+        {page === 'settings' ? (
+          <SettingsPage onToast={setToast} onDefaults={setOptions} />
+        ) : (
+          <>
         {user.role === 'super_admin' && <AccessRequests onToast={setToast} />}
+        <Stats jobs={jobs} />
         <Accounts
           megaAccounts={megaAccounts}
           driveAccounts={driveAccounts}
@@ -197,8 +233,8 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
 
         <section>
           <h2 className="text-sm font-semibold text-slate-400 uppercase mb-3">Transfer</h2>
-          <ServerPicker canEdit={user.role === 'super_admin'} onToast={setToast} />
-          <div className="grid grid-cols-2 gap-4">
+          <ServerPicker onSettings={user.role === 'super_admin' ? () => goTo('settings') : undefined} />
+          <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <select
                 className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
@@ -271,7 +307,18 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
           filesVersion={filesVersion}
           onJobAction={(id, a) => api.jobAction(id, a).then(refreshJobs)}
           onFileAction={(jobId, fileId, a) => api.fileAction(jobId, fileId, a).then(() => setFilesVersion((v) => v + 1))}
+          onResolve={(jobId, action, fileId) =>
+            api.resolveConflicts(jobId, action, fileId).then(
+              () => {
+                setFilesVersion((v) => v + 1);
+                refreshJobs();
+              },
+              (e: Error) => setToast(e.message),
+            )
+          }
         />
+          </>
+        )}
       </main>
 
       {toast && (
@@ -283,6 +330,29 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
         </div>
       )}
     </div>
+  );
+}
+
+function Stats({ jobs }: { jobs: Job[] }) {
+  if (jobs.length === 0) return null;
+  const sum = (of: (j: Job) => number) => jobs.reduce((a, j) => a + of(j), 0);
+  const ended = jobs.filter((j) => j.state === 'completed' || j.state === 'failed');
+  const good = ended.filter((j) => j.state === 'completed').length;
+  const stats: [string, string][] = [
+    ['Transfers', String(jobs.length)],
+    ['Files copied', String(sum((j) => j.completedFiles))],
+    ['Data copied', formatBytes(sum((j) => j.transferredBytes))],
+    ['Finished without errors', ended.length > 0 ? `${Math.round((good / ended.length) * 100)}%` : '-'],
+  ];
+  return (
+    <dl className="grid grid-cols-2 md:grid-cols-4 gap-4" title="Your last 100 transfers">
+      {stats.map(([label, value]) => (
+        <div key={label} className="border border-slate-700 rounded-lg p-4 bg-slate-900/40">
+          <dt className="text-sm text-slate-400">{label}</dt>
+          <dd className="text-2xl font-semibold mt-1 tabular-nums">{value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -342,27 +412,28 @@ function Accounts({
   return (
     <section>
       <h2 className="text-sm font-semibold text-slate-400 uppercase mb-3">Accounts</h2>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid gap-4 md:grid-cols-2">
         <div className="border border-slate-700 rounded-lg p-4 bg-slate-900/40">
           <div className="font-medium mb-2">MEGA</div>
-          <div className="flex gap-2 mb-3">
+          <div className="flex flex-wrap gap-2 mb-3">
             <input
-              className="flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
+              className="flex-1 min-w-40 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
               placeholder="MEGA email"
               name="mega-email"
               autoComplete="off"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
             />
-            <input
-              className="flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
-              placeholder="MEGA password"
-              name="mega-password"
-              autoComplete="new-password"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
+            <div className="flex-1 min-w-40">
+              <PasswordInput
+                className="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
+                placeholder="MEGA password"
+                name="mega-password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </div>
             <button className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-sm disabled:opacity-40" disabled={busy} onClick={addMega}>
               Add
             </button>
@@ -403,6 +474,7 @@ function AccountList({ accounts, onRemove }: { accounts: Account[]; onRemove: (i
 }
 
 type JobActionFn = (id: string, a: 'pause' | 'resume' | 'cancel' | 'retry') => void;
+type ResolveFn = (jobId: string, action: ConflictAction, fileId?: string) => void;
 type FileActionFn = (jobId: string, fileId: string, a: 'pause' | 'resume' | 'cancel') => void;
 
 function Jobs({
@@ -411,12 +483,14 @@ function Jobs({
   filesVersion,
   onJobAction,
   onFileAction,
+  onResolve,
 }: {
   jobs: Job[];
   fileProgress: Map<string, FileProgress>;
   filesVersion: number;
   onJobAction: JobActionFn;
   onFileAction: FileActionFn;
+  onResolve: ResolveFn;
 }) {
   if (jobs.length === 0) return null;
   return (
@@ -431,6 +505,7 @@ function Jobs({
             filesVersion={filesVersion}
             onJobAction={onJobAction}
             onFileAction={onFileAction}
+            onResolve={onResolve}
           />
         ))}
       </div>
@@ -438,18 +513,26 @@ function Jobs({
   );
 }
 
+const CHOICES: [ConflictAction, string][] = [
+  ['skip', 'Skip'],
+  ['replace', 'Replace'],
+  ['rename', 'Keep both'],
+];
+
 function JobRow({
   job: j,
   fileProgress,
   filesVersion,
   onJobAction,
   onFileAction,
+  onResolve,
 }: {
   job: Job;
   fileProgress: Map<string, FileProgress>;
   filesVersion: number;
   onJobAction: JobActionFn;
   onFileAction: FileActionFn;
+  onResolve: ResolveFn;
 }) {
   const [open, setOpen] = useState(false);
   const [files, setFiles] = useState<JobFile[]>([]);
@@ -488,13 +571,23 @@ function JobRow({
           {formatBytes(j.transferredBytes)} / {formatBytes(j.totalBytes)} ({pct}%)
         </span>
       </div>
+      {j.conflicts > 0 && (
+        <div className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm flex flex-wrap items-center gap-2">
+          <span className="flex-1 min-w-60">
+            {j.conflicts === 1 ? '1 file already exists' : `${j.conflicts} files already exist`} in Drive. Open the list to choose one by one, or for all:
+          </span>
+          {CHOICES.map(([action, label]) => (
+            <ActionBtn key={action} label={j.conflicts === 1 ? label : `${label} (all)`} onClick={() => onResolve(j.id, action)} />
+          ))}
+        </div>
+      )}
       {j.error && <div className="text-red-400 text-xs mt-1">{j.error}</div>}
 
       {open && (
         <div className="mt-3 border-t border-slate-800 pt-2 space-y-1">
           {files.length === 0 && <div className="text-slate-600 text-xs">No files yet…</div>}
           {files.map((f) => (
-            <FileRow key={f.id} jobId={j.id} file={f} progress={fileProgress.get(f.id)} onFileAction={onFileAction} />
+            <FileRow key={f.id} jobId={j.id} file={f} progress={fileProgress.get(f.id)} onFileAction={onFileAction} onResolve={onResolve} />
           ))}
         </div>
       )}
@@ -507,11 +600,13 @@ function FileRow({
   file: f,
   progress,
   onFileAction,
+  onResolve,
 }: {
   jobId: string;
   file: JobFile;
   progress?: FileProgress;
   onFileAction: FileActionFn;
+  onResolve: ResolveFn;
 }) {
   const done = f.committedOffset || progress?.committedOffset || 0;
   const size = f.size || progress?.sizeBytes || 0;
@@ -519,6 +614,22 @@ function FileRow({
   const pct = size > 0 ? Math.min(100, Math.round(((live ? progress?.committedOffset ?? done : done) / size) * 100)) : f.state === 'completed' ? 100 : 0;
   const name = f.path.split('/').pop();
   const terminal = f.state === 'completed' || f.state === 'cancelled' || f.state === 'skipped';
+
+  if (f.conflict) {
+    return (
+      <div className="text-xs flex flex-wrap items-center gap-2">
+        <span className="flex-1 truncate" title={f.path}>
+          {name}
+        </span>
+        <span className="text-amber-400">already exists ({formatBytes(f.size)} in MEGA)</span>
+        <span className="flex gap-1">
+          {CHOICES.map(([action, label]) => (
+            <MiniBtn key={action} label={label} onClick={() => onResolve(jobId, action, f.id)} />
+          ))}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div className="text-xs">

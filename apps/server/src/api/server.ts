@@ -9,6 +9,7 @@ import type { LogService } from '../services/log.service.js';
 import type { EventService } from '../services/event.service.js';
 import type { FlagsService } from '../services/flags.service.js';
 import type { ProviderAccountService } from '../services/provider-account.service.js';
+import type { SettingsService } from '../services/settings.service.js';
 import type { Metrics } from '../observability/metrics.js';
 import type { TransferEngine } from '../engine/engine.js';
 import type { ProgressBus } from '../realtime/bus.js';
@@ -19,6 +20,7 @@ import { registerBrowseRoutes } from './routes/browse.routes.js';
 import { registerJobRoutes } from './routes/jobs.routes.js';
 import { registerWsRoutes } from './routes/ws.routes.js';
 import { registerUserRoutes } from './routes/users.routes.js';
+import { registerSettingsRoutes } from './routes/settings.routes.js';
 import { registerServerRoutes } from './routes/servers.routes.js';
 
 export interface AppContext {
@@ -32,6 +34,7 @@ export interface AppContext {
   engine: TransferEngine;
   bus: ProgressBus;
   auth: AuthService;
+  settings: SettingsService;
 }
 
 declare module 'fastify' {
@@ -88,6 +91,7 @@ export async function buildServer(ctx: AppContext) {
       registerWsRoutes(api, ctx);
       registerServerRoutes(api, ctx);
       registerUserRoutes(api, ctx);
+      registerSettingsRoutes(api, ctx);
     },
     { prefix: '/api/v1' },
   );

@@ -50,12 +50,11 @@ HTTPS later by re-running with DOMAIN set.
 
 ## Finish the Google side
 
-1. Edit /opt/cloudcopy/.env and set:
-   - PUBLIC_URL to https://your-host (no trailing slash)
-   - GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET
-2. Restart: `systemctl restart cloudcopy`
+1. Open https://your-host, sign in as the super admin and go to Settings.
+2. Enter the Google client ID and secret there. They are stored encrypted and
+   work at once, without a restart.
 3. In Google Cloud Console, Credentials, your OAuth client, add this exact
-   redirect URI:
+   redirect URI (Settings shows it with a Copy button):
    `https://your-host/api/v1/accounts/gdrive/callback`
 
 ## Verify

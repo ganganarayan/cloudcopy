@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const CONFLICT_POLICIES = ['skip', 'skip_if_same_size', 'overwrite', 'rename'] as const;
+export const CONFLICT_POLICIES = ['skip', 'skip_if_same_size', 'replace_older', 'overwrite', 'rename', 'ask'] as const;
 export type ConflictPolicy = (typeof CONFLICT_POLICIES)[number];
 
 export const OPERATIONS = ['copy', 'move'] as const;
