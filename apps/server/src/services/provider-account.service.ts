@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { and, eq, isNull } from 'drizzle-orm';
 import { MegaProvider } from '../providers/mega/mega.provider.js';
 import { GDriveProvider } from '../providers/gdrive/gdrive.provider.js';
@@ -18,11 +19,12 @@ export interface AccountSummary {
   quotaUsed: number | null;
 }
 
+/** How long the user may take at Google's consent screen. */
+const OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
+
 /** Connects and persists provider accounts (credentials sealed at rest). */
 export class ProviderAccountService {
   private readonly key: Buffer;
-  /** Short-lived OAuth state → userId map (CSRF + which user is connecting). */
-  private oauthState = new Map<string, { userId: string; at: number }>();
 
   constructor(
     private readonly config: AppConfig,
@@ -73,24 +75,20 @@ export class ProviderAccountService {
 
   /** Begin the Drive OAuth flow; returns the Google consent URL. */
   startDriveConnect(userId: string): string {
-    const state = `${userId}.${Math.floor(Date.now() / 1000)}.${cryptoRandom()}`;
-    this.oauthState.set(state, { userId, at: Date.now() });
-    this.gcOauthState();
-    return buildConsentUrl(this.driveConfig(), state);
+    const body = `${userId}.${Date.now()}.${randomBytes(12).toString('hex')}`;
+    return buildConsentUrl(this.driveConfig(), `${body}.${this.signState(body)}`);
   }
 
   /** Complete the Drive OAuth flow from the callback code+state. */
   async finishDriveConnect(userId: string, state: string, code: string): Promise<AccountSummary> {
-    const entry = this.oauthState.get(state);
-    if (!entry || entry.userId !== userId) throw new Error('Invalid or expired OAuth state');
-    this.oauthState.delete(state);
+    if (!this.isOwnState(userId, state)) throw new Error('Invalid or expired OAuth state');
     const provider = new GDriveProvider(this.driveConfig());
     const authState = await provider.authenticate({ kind: 'oauth_code', code, redirectUri: this.driveConfig().redirectUri });
     const label = String(authState.meta.email ?? 'Google Drive');
     const [row] = await this.db
       .insert(providerAccounts)
       .values({
-        userId: entry.userId,
+        userId,
         providerId: 'gdrive',
         label,
         authBlob: sealJson(authState, this.key),
@@ -127,12 +125,21 @@ export class ProviderAccountService {
     };
   }
 
-  private gcOauthState(): void {
-    const cutoff = Date.now() - 10 * 60 * 1000;
-    for (const [k, v] of this.oauthState) if (v.at < cutoff) this.oauthState.delete(k);
+  /**
+   * The OAuth state is signed rather than remembered, so a restart while the user is at
+   * Google does not lose it. It proves that this user started the flow, recently.
+   */
+  private signState(body: string): string {
+    return createHmac('sha256', this.key).update(`cloudcopy oauth state:${body}`).digest('hex');
   }
-}
 
-function cryptoRandom(): string {
-  return Math.random().toString(36).slice(2, 10);
+  private isOwnState(userId: string, state: string): boolean {
+    const cut = state.lastIndexOf('.');
+    const body = state.slice(0, cut);
+    const given = Buffer.from(state.slice(cut + 1));
+    const wanted = Buffer.from(this.signState(body));
+    if (cut < 0 || given.length !== wanted.length || !timingSafeEqual(given, wanted)) return false;
+    const [owner, at] = body.split('.');
+    return owner === userId && Date.now() - Number(at) < OAUTH_STATE_TTL_MS;
+  }
 }

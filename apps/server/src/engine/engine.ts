@@ -82,6 +82,7 @@ export class TransferEngine {
   private holdUntil = 0;
   private holds = 0;
   private lastChunkAt = 0;
+  private pumpFailing = false;
   private readonly outageWaits = new Map<string, number>();
 
   constructor(
@@ -167,7 +168,9 @@ export class TransferEngine {
     await this.events.append('JobCreated', { jobId: job.id, name: input.name }, input.userId);
     void this.prepareJob(job.id).catch((err) => {
       this.log.error('engine', 'prepareJob failed', { err: (err as Error).message }, { jobId: job.id });
-      void this.failJob(job.id, (err as Error).message);
+      this.failJob(job.id, (err as Error).message).catch((again: unknown) =>
+        this.log.error('engine', 'job could not be marked failed', { err: String(again) }, { jobId: job.id }),
+      );
     });
     return job.id;
   }
@@ -423,7 +426,19 @@ export class TransferEngine {
 
   // ── worker pump ──────────────────────────────────────────────────────────────
 
+  /** Never rejects: a database that is restarting or asleep must not end the process. The poll tries again. */
   private async pump(): Promise<void> {
+    try {
+      await this.claimFiles();
+      this.pumpFailing = false;
+    } catch (err) {
+      // Once per outage, not every two seconds.
+      if (!this.pumpFailing) this.log.warn('engine', 'could not look for work, trying again', { err: String(err) });
+      this.pumpFailing = true;
+    }
+  }
+
+  private async claimFiles(): Promise<void> {
     if (!this.running) return;
     // Reset any destination account whose 24h window has elapsed, so jobs that
     // were paused at the daily cap become claimable again automatically.
