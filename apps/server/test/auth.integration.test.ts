@@ -20,6 +20,7 @@ import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
 import { TransferEngine } from '../src/engine/engine.js';
 import { buildServer } from '../src/api/server.js';
+import { detectServer } from '../src/api/routes/servers.routes.js';
 
 const PORT = 54331;
 const MIGRATIONS = join(__dirname, '../src/db/migrations');
@@ -98,7 +99,7 @@ const get = (url: string, c?: string) =>
 
 describe('super admin and logins', () => {
   it('closes every data route to strangers', async () => {
-    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/ws']) {
+    for (const url of ['/accounts', '/jobs', `/jobs/${ownerId}/files`, `/accounts/${legacyAccountId}/browse`, '/accounts/gdrive/connect', '/servers', '/ws']) {
       expect((await get(url)).statusCode, url).toBe(401);
     }
     expect((await get('/accounts', 'cc_session=made-up')).statusCode).toBe(401);
@@ -165,6 +166,27 @@ describe('super admin and logins', () => {
       payload: { name: 'x', sourceAccountId: account!.id, destAccountId: legacyAccountId, sourceSelection: [{ nodeId: 'n', path: 'p', isFolder: false }], destFolderId: 'root' },
     });
     expect(create.statusCode).toBe(404);
+  });
+
+  it('keeps the addresses of the transfer servers, as bare https origins', async () => {
+    const put = (kind: string, url: string) =>
+      app.inject({ method: 'PUT', url: `/api/v1/servers/${kind}`, headers: { cookie }, payload: { url } });
+    for (const bad of ['http://a.example', 'javascript:alert(1)', 'https://u:p@a.example', 'nope']) {
+      expect((await put('oracle', bad)).statusCode, bad).toBe(400);
+    }
+    expect((await put('azure', 'https://a.example')).statusCode).toBe(400);
+    expect((await put('oracle', 'https://a.example/some/path')).statusCode).toBe(200);
+    await put('google', 'https://b.example');
+    expect((await get('/servers', cookie)).json().servers).toEqual([
+      { kind: 'google', label: 'Google Cloud', url: 'https://b.example' },
+      { kind: 'oracle', label: 'Oracle Cloud', url: 'https://a.example' },
+    ]);
+  });
+
+  it('knows which cloud it runs on', () => {
+    expect(detectServer(() => 'Google')).toBe('google');
+    expect(detectServer((f) => (f === 'chassis_asset_tag' ? 'OracleCloud.com' : 'QEMU'))).toBe('oracle');
+    expect(detectServer(() => '')).toBeNull();
   });
 
   it('locks out a disabled user at once', async () => {

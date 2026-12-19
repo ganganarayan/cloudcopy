@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import Fastify, { type FastifyError } from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
@@ -17,6 +18,7 @@ import { registerAccountRoutes } from './routes/accounts.routes.js';
 import { registerBrowseRoutes } from './routes/browse.routes.js';
 import { registerJobRoutes } from './routes/jobs.routes.js';
 import { registerWsRoutes } from './routes/ws.routes.js';
+import { registerServerRoutes } from './routes/servers.routes.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -42,6 +44,15 @@ declare module 'fastify' {
 }
 
 const startedAt = Date.now();
+
+/** On a VM the app runs from a git checkout; Railway passes the same facts as variables. */
+function git(...args: string[]): string | null {
+  try {
+    return execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 export async function buildServer(ctx: AppContext) {
   const app = Fastify({
@@ -74,6 +85,7 @@ export async function buildServer(ctx: AppContext) {
       registerBrowseRoutes(api, ctx);
       registerJobRoutes(api, ctx);
       registerWsRoutes(api, ctx);
+      registerServerRoutes(api, ctx);
     },
     { prefix: '/api/v1' },
   );
@@ -102,11 +114,13 @@ export async function buildServer(ctx: AppContext) {
   );
 
   // Which commit is live, to check a deploy against the pushed SHA.
-  app.get('/api/version', async () => ({
+  // Read once at boot, so it names the running build and not a newer checkout.
+  const build = {
     version: '0.1.0',
-    commit: process.env.RAILWAY_GIT_COMMIT_SHA ?? null,
-    branch: process.env.RAILWAY_GIT_BRANCH ?? null,
-  }));
+    commit: process.env.RAILWAY_GIT_COMMIT_SHA ?? git('rev-parse', 'HEAD'),
+    branch: process.env.RAILWAY_GIT_BRANCH ?? git('rev-parse', '--abbrev-ref', 'HEAD'),
+  };
+  app.get('/api/version', async () => build);
 
   app.get('/metrics', async (_req, reply) => {
     reply.header('content-type', ctx.metrics.registry.contentType);

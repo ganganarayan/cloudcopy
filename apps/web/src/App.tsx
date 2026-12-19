@@ -11,6 +11,7 @@ import {
   type User,
 } from './api.js';
 import { FolderPane, type Selected } from './FolderPane.js';
+import { ServerPicker } from './ServerPicker.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
 const ACTIVE = new Set(['queued', 'preparing', 'scanning', 'planning', 'running', 'retrying', 'paused']);
@@ -194,6 +195,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
 
         <section>
           <h2 className="text-sm font-semibold text-slate-400 uppercase mb-3">Transfer</h2>
+          <ServerPicker canEdit={user.role === 'super_admin'} onToast={setToast} />
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">
               <select

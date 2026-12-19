@@ -90,3 +90,14 @@ start the transfer.
 - cloudcopy.service: systemd unit, Restart=always.
 - Caddyfile: reverse proxy with automatic HTTPS, WebSocket passthrough.
 - env.example: environment template (setup.sh fills the secrets).
+
+## Same setup on Google Cloud
+
+setup.sh also runs unchanged on a Google Compute Engine VM with Ubuntu 22.04.
+The app detects which cloud it is on, and the "Run transfers on" dropdown
+switches between the Google and Oracle copies. Each copy has its own database,
+sign-in and connected accounts.
+
+Use the Standard network tier. Google lists data sent from a VM to Google Drive
+as "No charge"; check the billing report after a small test before a large run.
+On a VM with 2 GB of RAM, add 2 GB of swap before running setup.sh.

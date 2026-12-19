@@ -76,6 +76,12 @@ export interface User {
   role: 'super_admin' | 'user';
 }
 
+export interface ServerList {
+  /** The cloud this copy of the app runs on, when it is one of the known ones. */
+  current: string | null;
+  servers: { kind: string; label: string; url: string | null }[];
+}
+
 /** Fired when the server no longer recognises this browser's session. */
 export const SIGNED_OUT_EVENT = 'cloudcopy:signed-out';
 
@@ -104,6 +110,13 @@ export const api = {
   setup: (input: { code: string; displayName: string; email: string; password: string }) =>
     postJson('/auth/setup', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
   logout: () => fetch(`${base}/auth/logout`, { method: 'POST' }).then((r) => json(r)),
+  listServers: () => fetch(`${base}/servers`).then((r) => json<ServerList>(r)),
+  saveServer: (kind: string, url: string) =>
+    fetch(`${base}/servers/${kind}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url }),
+    }).then((r) => json<ServerList>(r)),
   listAccounts: () => fetch(`${base}/accounts`).then((r) => json<{ accounts: Account[] }>(r)).then((d) => d.accounts),
   addMega: (email: string, password: string, label = '') =>
     fetch(`${base}/accounts/mega`, {
