@@ -249,7 +249,7 @@ export const tools: Tool[] = [
         .enum(CONFLICT_POLICIES)
         .optional()
         .describe(
-          'skip: leave the one that is there. skip_if_same_size: skip only when the size is the same. replace_older: replace it when the source is newer. ' +
+          'skip: leave the one that is there. skip_if_same_size: skip when the size is the same, otherwise keep both. replace_older: skip what is up to date, replace it when the source is newer, otherwise keep both. ' +
             'overwrite: always replace, the old one goes to the trash. rename: keep both. ask: wait for a choice per file (resolve_conflicts). ' +
             "Left out: the user's own default from Settings.",
         ),
