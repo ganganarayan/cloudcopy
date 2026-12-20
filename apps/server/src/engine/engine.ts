@@ -100,6 +100,9 @@ export class TransferEngine {
   /** jobId -> time spent downloading and uploading, not yet saved. */
   private readonly pace = new Map<string, { down: LegClock; up: LegClock; savedAt: number }>();
 
+  /** Lists the source from the database where that is possible. Set at start-up. */
+  sourceLister?: (accountId: string) => Promise<Pick<CloudProvider, 'listFiles' | 'listFolders' | 'getMetadata'> | null>;
+
   constructor(
     private readonly config: AppConfig,
     private readonly db: Db,
@@ -246,7 +249,11 @@ export class TransferEngine {
     this.publishJobState(jobId, 'scanning');
 
     const source = await withRetry(() => this.connectAccount(job.sourceAccountId));
-    const { files: scanned, emptyDirs, folders } = await scanSelection(source, job.sourceSelection as SelectionEntry[], opts.recurse);
+    const listed = await this.sourceLister?.(job.sourceAccountId).catch((err: Error) => {
+      this.log.warn('engine', 'file list not usable, asking the source itself', { err: err.message }, { jobId });
+      return null;
+    });
+    const { files: scanned, emptyDirs, folders } = await scanSelection(listed ?? source, job.sourceSelection as SelectionEntry[], opts.recurse);
 
     await this.setJobState(jobId, 'planning');
 

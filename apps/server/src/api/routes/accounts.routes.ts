@@ -15,6 +15,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): vo
     const body = megaBody.parse(req.body);
     try {
       const account = await ctx.accounts.addMega(req.user.id, body.label, body.email, body.password);
+      void ctx.index.start().catch(() => {}); // make its file list at once
       return { account };
     } catch (err) {
       ctx.log.warn('auth', 'MEGA connect failed', { err: (err as Error).message });
@@ -39,6 +40,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): vo
     }
     try {
       await ctx.accounts.finishDriveConnect(req.user.id, q.state, q.code);
+      void ctx.index.start().catch(() => {}); // make its file list at once
       return reply.redirect(`/?drive=connected`);
     } catch (err) {
       ctx.log.warn('auth', 'Drive connect failed', { err: (err as Error).message });

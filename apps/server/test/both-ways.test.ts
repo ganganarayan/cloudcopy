@@ -119,6 +119,60 @@ describe('upload to MEGA', () => {
   });
 });
 
+describe('file operations in MEGA', () => {
+  it('moves, trashes, restores and deletes for good, and knows it at once', async () => {
+    const { storage, mega } = megaAccount();
+    const a = await mega.createFolder('root', 'A');
+    const b = await mega.createFolder('root', 'B');
+    const inner = await mega.createFolder(a.id, 'Inner');
+    const all = async () => {
+      const out: string[] = [];
+      for await (const page of mega.listAll()) out.push(...page.map((o) => `${o.parentId}/${o.name}`));
+      return out.sort();
+    };
+    expect(await all()).toEqual([`${a.id}/Inner`, 'top/A', 'top/B']);
+    await mega.move(inner.id, b.id);
+    expect(await mega.listFolders(a.id)).toEqual([]);
+    expect((await mega.listFolders(b.id)).map((f) => f.name)).toEqual(['Inner']);
+    await mega.move(inner.id, 'root');
+    expect(await all()).toEqual(['top/A', 'top/B', 'top/Inner']);
+
+    await expect(mega.purge(inner.id)).rejects.toThrow('not in the trash');
+    await mega.delete(inner.id);
+    expect(await mega.inTrash(inner.id)).toBe(true);
+    expect(await all()).toEqual(['top/A', 'top/B']);
+    await mega.restore(inner.id, b.id);
+    expect(await mega.inTrash(inner.id)).toBe(false);
+    expect((await mega.listFolders(b.id)).map((f) => f.name)).toEqual(['Inner']);
+
+    await mega.delete(inner.id);
+    await mega.purge(inner.id);
+    expect(await mega.inTrash(inner.id)).toBeNull();
+    expect(storage.trash.children ?? []).toEqual([]);
+  });
+});
+
+describe('changes in Drive', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('tells deleted and trashed from changed, and where to go on', async () => {
+    const p = new GDriveProvider({ clientId: 'a', clientSecret: 'b', redirectUri: 'c' });
+    (p as unknown as { client: unknown }).client = { getAccessToken: () => Promise.resolve({ token: 't' }) };
+    const file = { id: 'f', name: 'f.txt', mimeType: 'text/plain', size: '5', parents: ['top'] };
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        newStartPageToken: '9',
+        changes: [
+          { fileId: 'f', removed: false, file: { ...file, trashed: false } },
+          { fileId: 'g', removed: false, file: { ...file, id: 'g', trashed: true } },
+          { fileId: 'h', removed: true },
+          { changeType: 'drive' },
+        ],
+      }),
+    );
+    expect(await p.changes('1')).toMatchObject({ changed: [{ id: 'f', size: 5, parentId: 'top' }], removed: ['g', 'h'], cursor: '9', more: false });
+  });
+});
+
 describe('download from Drive', () => {
   afterEach(() => vi.unstubAllGlobals());
   const drive = () => {

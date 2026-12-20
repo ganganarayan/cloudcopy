@@ -21,6 +21,9 @@ import { registerJobRoutes } from './routes/jobs.routes.js';
 import { registerWsRoutes } from './routes/ws.routes.js';
 import { registerUserRoutes } from './routes/users.routes.js';
 import { registerSettingsRoutes } from './routes/settings.routes.js';
+import { registerFileRoutes } from './routes/files.routes.js';
+import type { FileIndex } from '../services/file-index.service.js';
+import type { FilesService } from '../services/files.service.js';
 import { registerServerRoutes } from './routes/servers.routes.js';
 
 export interface AppContext {
@@ -35,6 +38,8 @@ export interface AppContext {
   bus: ProgressBus;
   auth: AuthService;
   settings: SettingsService;
+  index: FileIndex;
+  files: FilesService;
 }
 
 declare module 'fastify' {
@@ -88,6 +93,7 @@ export async function buildServer(ctx: AppContext) {
       registerAccountRoutes(api, ctx);
       registerBrowseRoutes(api, ctx);
       registerJobRoutes(api, ctx);
+      registerFileRoutes(api, ctx);
       registerWsRoutes(api, ctx);
       registerServerRoutes(api, ctx);
       registerUserRoutes(api, ctx);

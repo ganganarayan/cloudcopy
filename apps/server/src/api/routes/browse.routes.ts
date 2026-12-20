@@ -4,6 +4,9 @@ import type { AppContext } from '../server.js';
 import { providerAccounts } from '../../db/schema.js';
 import type { AccountRow } from '../../providers/registry.js';
 
+const collator = new Intl.Collator('en', { numeric: true });
+const byName = (a: { name: string }, b: { name: string }) => collator.compare(a.name, b.name);
+
 export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): void {
   async function accountRow(userId: string, id: string): Promise<AccountRow | null> {
     const rows = await ctx.db
@@ -17,18 +20,25 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
   // Combined folders + files listing for the dual-pane browser.
   app.get('/accounts/:id/browse', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const { parentId, fresh } = req.query as { parentId?: string; fresh?: string };
+    const { parentId } = req.query as { parentId?: string };
     const account = await accountRow(req.user.id, id);
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     try {
-      // A MEGA account is read once and kept for a while: Refresh reads it again.
-      if (fresh) ctx.engine.getRegistry().invalidate(id);
+      const root = await ctx.index.rootOf(id);
+      const folder = root ? await ctx.index.node(id, parentId ?? root) : null;
+      if (folder) {
+        const all = (await ctx.index.children(id, folder.id)).sort(byName);
+        return {
+          folders: all.filter((n) => n.isFolder).map(({ id, name, size, files, hasSubfolders }) => ({ id, name, isFolder: true, size, files, hasSubfolders })),
+          files: all.filter((n) => !n.isFolder).map(({ id, name, size, unavailable }) => ({ id, name, size, isFolder: false, unavailable })),
+        };
+      }
+      // No list yet, or a folder that is not in it: ask the cloud itself.
       const provider = await ctx.engine.getRegistry().connect(account);
       const [folders, files] = await Promise.all([
         provider.listFolders(parentId ?? null),
         provider.listFiles(parentId ?? null),
       ]);
-      const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, 'en', { numeric: true });
       const parents = await provider.withSubfolders?.(folders.map((f) => f.id)).catch(() => undefined);
       return {
         folders: folders.sort(byName).map((f) => ({
@@ -55,6 +65,9 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     if (!q || q.trim().length < 1) return { folders: [] };
     try {
+      if (await ctx.index.rootOf(id)) {
+        return { folders: (await ctx.index.searchFolders(id, q.trim())).map((f) => ({ ...f, isFolder: true })) };
+      }
       const provider = await ctx.engine.getRegistry().connect(account);
       const folders = provider.searchFolders ? await provider.searchFolders(q.trim()) : [];
       return { folders: folders.map((f) => ({ id: f.id, name: f.name, isFolder: true })) };
@@ -72,6 +85,10 @@ export function registerBrowseRoutes(app: FastifyInstance, ctx: AppContext): voi
     if (!account) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     if (!folderId) return reply.status(400).send({ statusCode: 400, error: 'BadRequest', message: 'folderId required' });
     try {
+      const top = await ctx.index.rootOf(id);
+      if (top && (await ctx.index.node(id, folderId))?.isFolder) {
+        return { path: (await ctx.index.lineage(id, folderId)).filter((n) => n.id !== top) };
+      }
       const provider = await ctx.engine.getRegistry().connect(account);
       const [root, folder] = await Promise.all([provider.getMetadata('root'), provider.getMetadata(folderId)]);
       if (!folder.isFolder) return reply.status(400).send({ statusCode: 400, error: 'BadRequest', message: 'This link is not a folder' });

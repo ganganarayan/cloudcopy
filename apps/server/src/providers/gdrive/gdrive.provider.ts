@@ -6,6 +6,7 @@ import {
   ProviderError,
   type AuthState,
   type ByteRange,
+  type ChangePage,
   type ChunkResult,
   type CloudObject,
   type CloudProvider,
@@ -18,6 +19,7 @@ import {
   type UploadSession,
 } from '@cloudcopy/provider-sdk';
 import { guardDownload } from '../stream.js';
+import { withRetry } from '../../engine/retry.js';
 import { driveError, driveFetch, parseCommittedOffset } from './http.js';
 import { createOAuthClient, exchangeCode, type GoogleOAuthConfig } from './oauth.js';
 
@@ -161,6 +163,58 @@ export class GDriveProvider implements CloudProvider {
     const res = await this.api(`/files/${id}?fields=${FIELDS}&supportsAllDrives=true`);
     if (!res.ok) throw await driveError(res, 'getMetadata');
     return mapFile((await res.json()) as Record<string, unknown>);
+  }
+
+  async *listAll(): AsyncGenerator<CloudObject[]> {
+    let pageToken: string | undefined;
+    do {
+      const params = new URLSearchParams({
+        q: 'trashed = false',
+        fields: `nextPageToken,files(${FIELDS})`,
+        pageSize: '1000',
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+      });
+      if (pageToken) params.set('pageToken', pageToken);
+      const data = await withRetry(async () => {
+        const res = await this.api(`/files?${params}`);
+        if (!res.ok) throw await driveError(res, 'list all');
+        return (await res.json()) as { files?: Record<string, unknown>[]; nextPageToken?: string };
+      });
+      yield (data.files ?? []).map(mapFile);
+      pageToken = data.nextPageToken;
+    } while (pageToken);
+  }
+
+  async startCursor(): Promise<string> {
+    const res = await this.api('/changes/startPageToken?supportsAllDrives=true');
+    if (!res.ok) throw await driveError(res, 'changes');
+    return String(((await res.json()) as { startPageToken: string }).startPageToken);
+  }
+
+  async changes(cursor: string): Promise<ChangePage> {
+    const params = new URLSearchParams({
+      pageToken: cursor,
+      fields: `nextPageToken,newStartPageToken,changes(fileId,removed,file(${FIELDS},trashed))`,
+      pageSize: '1000',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+    });
+    const res = await this.api(`/changes?${params}`);
+    if (!res.ok) throw await driveError(res, 'changes');
+    const data = (await res.json()) as {
+      nextPageToken?: string;
+      newStartPageToken?: string;
+      changes?: { fileId?: string; removed?: boolean; file?: Record<string, unknown> & { trashed?: boolean } }[];
+    };
+    const changed: CloudObject[] = [];
+    const removed: string[] = [];
+    for (const c of data.changes ?? []) {
+      if (!c.fileId) continue; // a change to a shared drive itself
+      if (c.removed || !c.file || c.file.trashed) removed.push(c.fileId);
+      else changed.push(mapFile(c.file));
+    }
+    return { changed, removed, cursor: data.nextPageToken ?? data.newStartPageToken ?? cursor, more: !!data.nextPageToken };
   }
 
   async withSubfolders(ids: string[]): Promise<Set<string>> {
@@ -370,6 +424,29 @@ export class GDriveProvider implements CloudProvider {
       body: JSON.stringify({ trashed: true }),
     });
     if (!res.ok && res.status !== 404) throw await driveError(res, 'delete');
+  }
+
+  async inTrash(id: string): Promise<boolean | null> {
+    const res = await this.api(`/files/${id}?fields=trashed&supportsAllDrives=true`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw await driveError(res, 'trash state');
+    return Boolean(((await res.json()) as { trashed?: boolean }).trashed);
+  }
+
+  async restore(id: string, parentId: string): Promise<void> {
+    const res = await this.api(`/files/${id}?fields=id,parents&supportsAllDrives=true`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trashed: false }),
+    });
+    if (!res.ok) throw await driveError(res, 'restore');
+    const { parents } = (await res.json()) as { parents?: string[] };
+    if (!parents?.includes(parentId)) await this.move(id, parentId);
+  }
+
+  async purge(id: string): Promise<void> {
+    const res = await this.api(`/files/${id}?supportsAllDrives=true`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) throw await driveError(res, 'purge');
   }
 
   async createFolder(parentId: string | null, name: string): Promise<CloudObject> {

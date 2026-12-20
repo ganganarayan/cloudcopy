@@ -14,6 +14,9 @@ npm run dev:web      # in a second terminal → Vite UI on http://localhost:5173
 
 - **MEGA**: enter email + password in the Accounts panel → browse and select files/folders on the left.
 - **Google Drive**: needs a Google OAuth client (below). Once configured, click **Connect**. Tick files or folders and press **Transfer** (the arrows choose the direction), or drag them to the other side. They go into the folder ticked on the receiving side, or else the one open there. **Current Transfers** shows live speed and totals, **Log** keeps date, files, size and duration of every transfer.
+- **File lists**: each account is scanned once in the background and its list is kept in PostgreSQL. The bar at the bottom shows the progress, number of files and total size. After that Drive is only asked what changed; MEGA is read again after 6 hours or with **Refresh**.
+- **Duplicates**: before a transfer starts, the lists are compared. You see what is already in the target or elsewhere in that account, and choose skip, update, replace or keep both.
+- **Organize** (button on each side): new folder, rename, move and delete. Deleted items go to the **Trash** page, use storage for 30 days, can be restored until then, and are then deleted for good.
 
 Prefer your own Postgres? Set `DATABASE_URL` and `CREDENTIALS_KEY` (see `.env.example`) and use `npm run dev:external`.
 

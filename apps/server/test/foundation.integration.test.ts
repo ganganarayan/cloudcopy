@@ -17,6 +17,9 @@ import { SettingsService } from '../src/services/settings.service.js';
 import { AuthService } from '../src/services/auth.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
+import { ProviderRegistry } from '../src/providers/registry.js';
+import { FileIndex } from '../src/services/file-index.service.js';
+import { FilesService } from '../src/services/files.service.js';
 import { TransferEngine } from '../src/engine/engine.js';
 import { buildServer } from '../src/api/server.js';
 
@@ -130,7 +133,11 @@ describe('http server', () => {
     const bus = new ProgressBus();
     const metrics = createMetrics();
     const engine = new TransferEngine(config, handle.db, log, events, bus, metrics);
+    const registry = new ProviderRegistry(config);
+    const index = new FileIndex(handle.db, registry, log);
     const app = await buildServer({
+      index,
+      files: new FilesService(handle.db, index, registry, log),
       config,
       db: handle.db,
       log,

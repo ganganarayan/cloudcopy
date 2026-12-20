@@ -269,6 +269,72 @@ export const inventoryEntries = pgTable(
   ],
 );
 
+// ── file list of each account, so clouds are not listed again for every look ─
+
+export const cloudNodes = pgTable(
+  'cloud_nodes',
+  {
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => providerAccounts.id, { onDelete: 'cascade' }),
+    nodeId: text('node_id').notNull(),
+    parentId: text('parent_id'),
+    name: text('name').notNull(),
+    isFolder: boolean('is_folder').notNull(),
+    /** For a folder: the sum of everything in it. */
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
+    fileCount: integer('file_count').notNull().default(0),
+    modified: timestamp('modified', { withTimezone: true }),
+    unavailable: text('unavailable'),
+    /** Number of the full scan that saw it last. */
+    gen: integer('gen').notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.accountId, t.nodeId] }),
+    index('idx_cn_parent').on(t.accountId, t.parentId),
+    index('idx_cn_name').on(t.accountId, sql`lower(${t.name})`),
+  ],
+);
+
+export const accountIndex = pgTable('account_index', {
+  accountId: uuid('account_id')
+    .primaryKey()
+    .references(() => providerAccounts.id, { onDelete: 'cascade' }),
+  rootId: text('root_id'),
+  /** Place in the cloud's change feed, where it has one. */
+  cursor: text('cursor'),
+  gen: integer('gen').notNull().default(0),
+  /** NULL until the first scan is complete. */
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+  error: text('error'),
+});
+
+/** What was deleted here. Restorable until purge_at, then deleted for good. */
+export const trashItems = pgTable(
+  'trash_items',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => providerAccounts.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    nodeId: text('node_id').notNull(),
+    parentId: text('parent_id'),
+    name: text('name').notNull(),
+    path: text('path').notNull(),
+    isFolder: boolean('is_folder').notNull(),
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+    fileCount: integer('file_count').notNull(),
+    /** trashed | restored | purged */
+    state: text('state').notNull().default('trashed'),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }).notNull().defaultNow(),
+    purgeAt: timestamp('purge_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [index('idx_trash_user').on(t.userId, t.state), index('idx_trash_due').on(t.state, t.purgeAt)],
+);
+
 // ── jobs / plans / files / chunks / sessions ────────────────────────────────
 
 export const jobs = pgTable(

@@ -11,8 +11,10 @@ export interface Account {
 export interface Entry {
   id: string;
   name: string;
-  /** Unknown for Google Drive folders. */
+  /** Unknown for Google Drive folders until the account has been scanned. */
   size?: number;
+  /** In a folder, once the account has been scanned. */
+  files?: number;
   isFolder: boolean;
   hasSubfolders?: boolean;
   /** Why it cannot be copied as a file. */
@@ -113,6 +115,59 @@ export interface Settings {
 }
 export type GoogleCheck = 'ok' | 'rejected' | 'redirect' | 'unknown';
 
+/** The list of files of an account, kept in the app's database. */
+export interface IndexStatus {
+  accountId: string;
+  /** Null until the first scan is complete. */
+  finishedAt: string | null;
+  error: string | null;
+  files: number | null;
+  bytes: number | null;
+  progress: { phase: 'waiting' | 'listing' | 'finishing'; files: number; folders: number; bytes: number; expectedBytes: number | null } | null;
+}
+
+export interface TrashItem {
+  id: string;
+  accountId: string;
+  name: string;
+  path: string;
+  isFolder: boolean;
+  size: number;
+  files: number;
+  deletedAt: string;
+  purgeAt: string;
+}
+
+export interface Comparison {
+  same: number;
+  different: number;
+  missing: number;
+}
+export interface DuplicateReport {
+  id: string;
+  name: string;
+  isFolder: boolean;
+  files: number;
+  /** The same name in the folder it would go into. */
+  there: Comparison | null;
+  elsewhere: ({ path: string; files: number; size: number } & Comparison)[];
+}
+
+export interface Outcome {
+  done: number;
+  failed: { name: string; message: string }[];
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    /** Names that already exist where something would go. */
+    readonly duplicates?: string[],
+  ) {
+    super(message);
+  }
+}
+
 export interface ServerList {
   /** The cloud this copy of the app runs on, when it is one of the known ones. */
   current: string | null;
@@ -125,8 +180,8 @@ export const SIGNED_OUT_EVENT = 'cloudcopy:signed-out';
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     if (res.status === 401) window.dispatchEvent(new Event(SIGNED_OUT_EVENT));
-    const body = (await res.json().catch(() => ({}))) as { message?: string };
-    throw new Error(body.message ?? `${res.status} ${res.statusText}`);
+    const body = (await res.json().catch(() => ({}))) as { message?: string; duplicates?: string[] };
+    throw new ApiError(body.message ?? `${res.status} ${res.statusText}`, body.duplicates);
   }
   return res.json() as Promise<T>;
 }
@@ -186,8 +241,29 @@ export const api = {
     }).then((r) => json<{ account: Account }>(r)),
   driveConnectUrl: () => fetch(`${base}/accounts/gdrive/connect`).then((r) => json<{ url: string }>(r)).then((d) => d.url),
   deleteAccount: (id: string) => fetch(`${base}/accounts/${id}`, { method: 'DELETE' }).then((r) => json(r)),
-  browse: (accountId: string, parentId?: string, fresh = false) => {
-    const q = new URLSearchParams({ ...(parentId ? { parentId } : {}), ...(fresh ? { fresh: '1' } : {}) });
+  /** open: the user is looking at the app, so old lists are brought up to date. */
+  indexStatus: (open = false) =>
+    fetch(`${base}/index${open ? '?open=1' : ''}`)
+      .then((r) => json<{ accounts: IndexStatus[] }>(r))
+      .then((d) => d.accounts),
+  /** Scan again, in the background. */
+  sync: (accountId: string) => postJson(`/accounts/${accountId}/sync`, {}).then((r) => json(r)),
+  createFolder: (accountId: string, parentId: string, name: string, allowDuplicates: boolean) =>
+    postJson(`/accounts/${accountId}/folders`, { parentId, name, allowDuplicates }).then((r) => json<object>(r)),
+  rename: (accountId: string, nodeId: string, name: string, allowDuplicates: boolean) =>
+    postJson(`/accounts/${accountId}/rename`, { nodeId, name, allowDuplicates }).then((r) => json<object>(r)),
+  moveItems: (accountId: string, ids: string[], toId: string, allowDuplicates: boolean) =>
+    postJson(`/accounts/${accountId}/move`, { ids, toId, allowDuplicates }).then((r) => json<Outcome>(r)),
+  deleteItems: (accountId: string, ids: string[]) => postJson(`/accounts/${accountId}/trash`, { ids }).then((r) => json<Outcome>(r)),
+  trash: () => fetch(`${base}/trash`).then((r) => json<{ items: TrashItem[] }>(r)).then((d) => d.items),
+  restore: (id: string) => postJson(`/trash/${id}/restore`, {}).then((r) => json<{ path: string }>(r)),
+  /** Null when an account has not been scanned yet. */
+  checkDuplicates: (input: { sourceAccountId: string; destAccountId: string; ids: string[]; destFolderId: string }) =>
+    postJson('/jobs/check', input)
+      .then((r) => json<{ duplicates: DuplicateReport[] | null }>(r))
+      .then((d) => d.duplicates),
+  browse: (accountId: string, parentId?: string) => {
+    const q = new URLSearchParams(parentId ? { parentId } : {});
     return fetch(`${base}/accounts/${accountId}/browse?${q}`).then((r) => json<{ folders: Entry[]; files: Entry[] }>(r));
   },
   searchFolders: (accountId: string, q: string) =>
@@ -238,6 +314,8 @@ export function formatBytes(n: number): string {
 }
 
 const inIndia = (n: number, digits: number) => n.toLocaleString('en-IN', { maximumFractionDigits: digits });
+
+export const formatCount = (n: number) => inIndia(n, 0);
 
 /** The same amount in KB, MB, GB and TB. */
 export function allUnits(bytes: number): string {

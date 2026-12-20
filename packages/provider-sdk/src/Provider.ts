@@ -53,6 +53,13 @@ export interface ChangeEvent {
   object: CloudObject;
 }
 
+export interface ChangePage {
+  changed: CloudObject[];
+  removed: string[];
+  cursor: string;
+  more: boolean;
+}
+
 /**
  * The provider contract. Adapters translate provider APIs into this interface
  * and NOTHING above this layer knows provider names. All errors thrown must
@@ -81,6 +88,13 @@ export interface CloudProvider {
   /** Bytes in a folder and everything below it, only where that is known at once. */
   folderSize?(id: string): number;
 
+  /** Every folder and file that is not in the trash, in pages, for the file list in the database. */
+  listAll?(): AsyncIterable<CloudObject[]>;
+  /** Where "now" is in the change feed. Only together with `changes`. */
+  startCursor?(): Promise<string>;
+  /** What changed since the cursor. `removed` includes what went to the trash. */
+  changes?(cursor: string): Promise<ChangePage>;
+
   /** Ranged decrypted/plain download stream. Range required when capabilities.rangeDownload. */
   downloadStream(id: string, range?: ByteRange): Promise<Readable>;
 
@@ -103,6 +117,11 @@ export interface CloudProvider {
   setModified?(id: string, modified: Date): Promise<void>;
   /** Goes to the provider's trash where there is one (capabilities.softDelete). */
   delete(id: string): Promise<void>;
+  /** Null when it no longer exists at all. */
+  inTrash?(id: string): Promise<boolean | null>;
+  restore?(id: string, parentId: string): Promise<void>;
+  /** Delete for good. Only for what is in the trash. */
+  purge?(id: string): Promise<void>;
   createFolder(parentId: string | null, name: string): Promise<CloudObject>;
 
   /** Optional change feed. Present only when capabilities.changeFeed. */

@@ -42,7 +42,7 @@ const nameOf = (o: CloudObject) => o.name || `unnamed-${o.id}`;
  * A selected folder keeps its own name at the destination, with its tree below it.
  */
 export async function scanSelection(
-  provider: CloudProvider,
+  provider: Pick<CloudProvider, 'listFiles' | 'listFolders' | 'getMetadata'>,
   selection: SelectionEntry[],
   recurse = true,
 ): Promise<ScanResult> {

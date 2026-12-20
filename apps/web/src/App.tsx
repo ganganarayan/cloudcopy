@@ -5,6 +5,8 @@ import { PasswordInput } from './PasswordInput.js';
 import { SettingsPage } from './SettingsPage.js';
 import { ServerPicker } from './ServerPicker.js';
 import { PAGE_IDS, pageFromUrl, PAGES, type Page } from './pages.js';
+import { IndexBar, useIndexStatus } from './IndexBar.js';
+import { TrashPage } from './TrashPage.js';
 import { TransferPanel } from './TransferPanel.js';
 import { CurrentTransfers, isActive, TransferLog, type FileProgress } from './Transfers.js';
 
@@ -22,6 +24,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
   const say = useCallback((text: string) => setToast({ text }), []);
   const [page, setPage] = useState<Page>(pageFromUrl);
   const refreshAccounts = useCallback(() => api.listAccounts().then(setAccounts).catch(() => {}), []);
+  const { status: index, check: checkIndex } = useIndexStatus(accounts);
   const refreshJobs = useCallback(() => api.listJobs().then(setJobs).catch(() => {}), []);
   const goTo = (p: Page) => {
     history.pushState({}, '', PAGES[p].path);
@@ -166,7 +169,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto p-6 space-y-8">
+      <main className="max-w-6xl mx-auto p-6 pb-32 space-y-8">
         {/* Stays in place behind the other pages, so open folders and ticked files are not lost. */}
         <div hidden={page !== 'transfers'} className="space-y-8">
         {user.role === 'super_admin' && <AccessRequests onToast={say} />}
@@ -182,6 +185,8 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
           <ServerPicker onSettings={user.role === 'super_admin' ? () => goTo('settings') : undefined} />
           <TransferPanel
             accounts={accounts}
+            index={index}
+            onIndex={checkIndex}
             options={options}
             onOptions={setOptions}
             onError={say}
@@ -197,13 +202,16 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
         </div>
         {page === 'current' && <CurrentTransfers jobs={jobs} onLog={() => goTo('log')} {...shared} />}
         {page === 'log' && <TransferLog jobs={jobs} {...shared} />}
+        {page === 'trash' && <TrashPage accounts={accounts} onToast={say} onChanged={checkIndex} />}
         {page === 'settings' && <SettingsPage onToast={say} onDefaults={setOptions} />}
       </main>
+
+      <IndexBar accounts={accounts} status={index} />
 
       {toast && (
         <div
           role="status"
-          className="fixed bottom-6 left-1/2 -translate-x-1/2 w-max max-w-[calc(100vw-2rem)] bg-slate-800 border border-slate-600 px-4 py-2 rounded-lg shadow-lg text-sm flex items-center gap-3 z-30"
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 w-max max-w-[calc(100vw-2rem)] bg-slate-800 border border-slate-600 px-4 py-2 rounded-lg shadow-lg text-sm flex items-center gap-3 z-30"
         >
           <span>{toast.text}</span>
           {toast.toCurrent && (

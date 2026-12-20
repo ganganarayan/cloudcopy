@@ -234,6 +234,21 @@ export class MegaProvider implements CloudProvider {
     return mapFile(node);
   }
 
+  /** The whole tree is in memory already. The trash is a tree of its own, so it is not included. */
+  async *listAll(): AsyncGenerator<CloudObject[]> {
+    const root = this.folder(null);
+    let page: CloudObject[] = [];
+    const todo: File[] = [...(root.children ?? [])];
+    for (let f = todo.pop(); f; f = todo.pop()) {
+      page.push({ ...mapFile(f), name: f.name || `unnamed-${f.nodeId}` });
+      if (f.directory) todo.push(...(f.children ?? []));
+      if (page.length < 2000) continue;
+      yield page;
+      page = [];
+    }
+    yield page;
+  }
+
   withSubfolders(ids: string[]): Promise<Set<string>> {
     return Promise.resolve(new Set(ids.filter((id) => this.node(id)?.children?.some((c) => c.directory))));
   }
@@ -375,10 +390,51 @@ export class MegaProvider implements CloudProvider {
   }
   async move(id: string, newParentId: string): Promise<void> {
     const node = this.ensure().files[id];
-    const target = this.ensure().files[newParentId];
+    const target = this.node(newParentId);
     if (!node || !target) throw new ProviderError('not_found', 'MEGA move: node or target missing');
-    await (node as { moveTo(t: File): Promise<void> }).moveTo(target);
+    try {
+      await (node as { moveTo(t: File): Promise<void> }).moveTo(target);
+    } catch (err) {
+      throw toProviderError(err, 'move');
+    }
+    this.relocate(node, target);
   }
+
+  /** megajs does not update its own tree, and would go on listing the node in its old place. */
+  private relocate(node: MutableFile, target: MutableFile | undefined): void {
+    const siblings = node.parent?.children;
+    const at = siblings?.indexOf(node) ?? -1;
+    if (at >= 0) siblings!.splice(at, 1);
+    node.parent = target;
+    if (target && !target.children?.includes(node)) (target.children ??= []).push(node);
+  }
+
+  inTrash(id: string): Promise<boolean | null> {
+    const storage = this.ensure();
+    const node = storage.files[id];
+    if (!node) return Promise.resolve(null);
+    let top: File = node;
+    while (top.parent) top = top.parent;
+    return Promise.resolve(top === storage.trash);
+  }
+
+  restore(id: string, parentId: string): Promise<void> {
+    return this.move(id, parentId);
+  }
+
+  async purge(id: string): Promise<void> {
+    if (!(await this.inTrash(id))) throw new ProviderError('unknown', 'MEGA purge: not in the trash');
+    const storage = this.ensure();
+    const node = storage.files[id]!;
+    try {
+      await (node as { delete(permanent: boolean): Promise<void> }).delete(true);
+    } catch (err) {
+      throw toProviderError(err, 'purge');
+    }
+    this.relocate(node, undefined);
+    delete storage.files[id];
+  }
+
   async rename(id: string, name: string): Promise<void> {
     const node = this.ensure().files[id];
     if (!node) throw new ProviderError('not_found', `MEGA node ${id} not found`);
@@ -392,11 +448,7 @@ export class MegaProvider implements CloudProvider {
     } catch (err) {
       throw toProviderError(err, 'delete');
     }
-    // megajs does not update its own tree here, and would go on listing the file.
-    const siblings = node.parent?.children;
-    const at = siblings?.indexOf(node) ?? -1;
-    if (at >= 0) siblings!.splice(at, 1);
-    node.parent = this.ensure().trash;
+    this.relocate(node, this.ensure().trash);
   }
   async createFolder(parentId: string | null, name: string): Promise<CloudObject> {
     const parent = this.folder(parentId);

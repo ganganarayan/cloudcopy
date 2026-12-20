@@ -2,6 +2,7 @@ export const PAGES = {
   transfers: { path: '/', label: 'Transfers' },
   current: { path: '/current', label: 'Current Transfers' },
   log: { path: '/log', label: 'Log' },
+  trash: { path: '/trash', label: 'Trash' },
   settings: { path: '/settings', label: 'Settings' },
 } as const;
 

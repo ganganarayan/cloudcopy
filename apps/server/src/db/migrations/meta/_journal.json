@@ -57,6 +57,13 @@
       "when": 1797751318937,
       "tag": "0007_average_speeds",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797753619488,
+      "tag": "0008_file_index",
+      "breakpoints": true
     }
   ]
 }

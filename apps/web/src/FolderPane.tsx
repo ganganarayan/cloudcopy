@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type DragEvent } from 'react';
-import { api, formatBytes, type Account, type Entry } from './api.js';
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
+import { api, ApiError, formatBytes, formatCount, formatIST, PROVIDER_NAMES, type Account, type Entry, type Outcome } from './api.js';
+import { Dialog } from './Dialog.js';
 
 interface Crumb {
   /** undefined is the top folder of the account. */
@@ -12,8 +13,9 @@ export interface Selected {
   name: string;
   path: string;
   isFolder: boolean;
-  /** Unknown for Google Drive folders. */
+  /** Unknown for Google Drive folders until the account has been scanned. */
   size?: number;
+  files?: number;
   /** Folders it lies in, so a file inside a selected folder is not selected twice. */
   ancestors: string[];
 }
@@ -40,24 +42,50 @@ interface Props {
   /** Something from the other side is being dragged. */
   canDrop: boolean;
   onDropInto: (target: Target) => void;
+  /** Changes when the list of this account in the database has been renewed. */
+  version: string | null;
+  onIndex: () => void;
+  onToast: (message: string) => void;
+  /** These items were moved or deleted, so ticks on them no longer hold. */
+  onGone: (ids: string[]) => void;
 }
 
+/** A question to answer before something is changed. With `name` there is a field to type in. */
+interface Ask {
+  title: string;
+  text: string;
+  name?: string;
+  button: string;
+  danger?: boolean;
+  run: (name: string) => void;
+}
+
+const BIN_DAYS = 30;
+const count = (items: Selected[]) => (items.length === 1 ? `"${items[0]!.name}"` : `${items.length} items`);
+
 /** One side of the transfer: a folder tree to look around, select, drag from and drop on. */
-export function FolderPane({ account, selected, onSelect, onFolder, onDragItems, receives, canDrop, onDropInto }: Props) {
+export function FolderPane({ account, selected, onSelect, onFolder, onDragItems, receives, canDrop, onDropInto, version, onIndex, onToast, onGone }: Props) {
   const [crumbs, setCrumbs] = useState<Crumb[]>([{ id: undefined, name: account.label }]);
   const [history, setHistory] = useState<Crumb[][]>([]);
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [over, setOver] = useState<string | null>(null);
+  // Organizing has ticks of its own, so it never changes what is to be transferred.
+  const [organize, setOrganize] = useState(false);
+  const [marked, setMarked] = useState<Map<string, Selected>>(new Map());
+  const [moving, setMoving] = useState<Selected[] | null>(null);
+  const [dragged, setDragged] = useState<Selected[] | null>(null);
+  const [ask, setAsk] = useState<Ask | null>(null);
+  const [working, setWorking] = useState(false);
 
   const current = crumbs[crumbs.length - 1]!;
   const currentKey = keyOf(current.id);
 
   const load = useCallback(
-    (id: string | undefined, fresh = false) => {
+    (id: string | undefined, quiet = false) => {
       const put = (l: Listing) => setListings((all) => ({ ...all, [keyOf(id)]: l }));
-      put('loading');
-      return api.browse(account.id, id, fresh).then(put, (e: Error) => put({ error: e.message }));
+      if (!quiet) put('loading');
+      return api.browse(account.id, id).then(put, (e: Error) => put({ error: e.message }));
     },
     [account.id],
   );
@@ -68,21 +96,99 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentKey]);
 
+  /** Show every open folder as it is now. Other folders are read again when they are opened. */
+  const reload = () => {
+    const open = [...new Set([currentKey, ...expanded])];
+    setListings((all) => Object.fromEntries(open.flatMap((k) => (all[k] ? [[k, all[k]]] : []))));
+    for (const k of open) void load(k === ROOT ? undefined : k, true);
+  };
+  const shown = useRef(version);
+  useEffect(() => {
+    if (shown.current === version) return;
+    shown.current = version;
+    reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version]);
+
   const go = (next: Crumb[]) => {
+    setMarked(new Map());
     setHistory((h) => [...h, crumbs]);
     setCrumbs(next);
   };
   const back = () => {
     const last = history[history.length - 1];
     if (!last) return;
+    setMarked(new Map());
     setHistory((h) => h.slice(0, -1));
     setCrumbs(last);
   };
   const refresh = async () => {
-    const open = [...new Set([currentKey, ...expanded])].filter((k) => listings[k]);
-    // The first call makes the server read the account again, the others then see the same.
-    await load(open[0] === ROOT ? undefined : open[0], true);
-    for (const k of open.slice(1)) void load(k === ROOT ? undefined : k);
+    reload();
+    // The bar at the bottom shows the scan, and the folders are shown again when it is done.
+    await api.sync(account.id).catch((e: Error) => onToast(e.message));
+    onIndex();
+  };
+
+  // ── changing files ──
+
+  const perform = async (doing: (allowDuplicates: boolean) => Promise<Outcome | object>, done: string, gone: string[], allowDuplicates = false) => {
+    setWorking(true);
+    try {
+      const r = await doing(allowDuplicates);
+      const failed = 'failed' in r ? r.failed : [];
+      onToast(failed.length === 0 ? done : `Not done for ${failed.map((f) => `${f.name} (${f.message})`).join(', ')}`);
+      setMarked(new Map());
+      setMoving(null);
+      onGone(gone);
+    } catch (e) {
+      const twice = e instanceof ApiError ? e.duplicates : undefined;
+      if (!twice) return onToast((e as Error).message);
+      setAsk({
+        title: twice.length === 1 ? `"${twice[0]}" already exists there` : `${twice.length} of these names already exist there`,
+        text: `${twice.length > 1 ? `${twice.join(', ')}. ` : ''}If you continue, there will be two with the same name. Nothing is replaced or merged.`,
+        button: 'Continue anyway',
+        run: () => void perform(doing, done, gone, true),
+      });
+    } finally {
+      setWorking(false);
+      reload();
+      onIndex();
+    }
+  };
+  const move = (items: Selected[], to: Target) => {
+    const ids = items.map((i) => i.nodeId);
+    void perform((allow) => api.moveItems(account.id, ids, to.id, allow), `Moved ${count(items)} into ${to.path}`, ids);
+  };
+  const askMove = (items: Selected[], to: Target) =>
+    setAsk({ title: `Move ${count(items)}?`, text: `Into ${to.path}, in the same account. Nothing is copied.`, button: 'Move', run: () => move(items, to) });
+  const askNewFolder = () =>
+    setAsk({
+      title: `New folder in ${current.name}`,
+      text: '',
+      name: '',
+      button: 'Make folder',
+      run: (name) => void perform((allow) => api.createFolder(account.id, currentKey, name, allow), `Made the folder ${name}`, []),
+    });
+  const askRename = (item: Selected) =>
+    setAsk({
+      title: `Rename "${item.name}"`,
+      text: '',
+      name: item.name,
+      button: 'Rename',
+      run: (name) => void perform((allow) => api.rename(account.id, item.nodeId, name, allow), `Renamed to ${name}`, [item.nodeId]),
+    });
+  const askDelete = (items: Selected[]) => {
+    const ids = items.map((i) => i.nodeId);
+    const size = items.reduce((a, i) => a + (i.size ?? 0), 0);
+    const files = items.reduce((a, i) => a + (i.isFolder ? (i.files ?? 0) : 1), 0);
+    const until = formatIST(new Date(Date.now() + BIN_DAYS * 24 * 60 * 60_000).toISOString());
+    setAsk({
+      title: `Delete ${count(items)} from ${PROVIDER_NAMES[account.providerId]}?`,
+      text: `${formatCount(files)} ${files === 1 ? 'file' : 'files'}, ${formatBytes(size)}. They go to the trash and keep using storage until ${until}. Then they are deleted for good. Until then you can restore them on the Trash page.`,
+      button: 'Move to trash',
+      danger: true,
+      run: () => void perform(() => api.deleteItems(account.id, ids), `${count(items)} moved to the trash. You can restore it on the Trash page until ${until}.`, ids),
+    });
   };
   const toggleOpen = (id: string) => {
     const next = new Set(expanded);
@@ -105,41 +211,47 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
     path: [...parents.slice(1).map((c) => c.name), e.name].join('/'),
     isFolder: e.isFolder,
     size: e.size,
+    files: e.files,
     ancestors: parents.flatMap((c) => c.id ?? []),
   });
+  const ticks = organize ? marked : selected;
+  const asTarget = receives && !organize;
   const toggleSelect = (item: Selected) => {
-    const next = new Map(selected);
+    const next = new Map(ticks);
     if (!next.delete(item.nodeId)) {
       for (const [id, s] of next) if (s.ancestors.includes(item.nodeId)) next.delete(id);
       next.set(item.nodeId, item);
     }
-    onSelect(next);
+    if (organize) setMarked(next);
+    else onSelect(next);
   };
 
   const dropOn = (target: Target) =>
-    canDrop
+    canDrop || dragged?.some((i) => i.nodeId !== target.id && (i.ancestors[i.ancestors.length - 1] ?? ROOT) !== target.id)
       ? {
           onDragOver: (e: DragEvent) => {
             e.preventDefault();
             e.stopPropagation();
-            e.dataTransfer.dropEffect = 'copy';
+            e.dataTransfer.dropEffect = dragged ? 'move' : 'copy';
             if (over !== target.id) setOver(target.id);
           },
           onDrop: (e: DragEvent) => {
             e.preventDefault();
             e.stopPropagation();
             setOver(null);
-            onDropInto(target);
+            if (dragged) askMove(dragged, target);
+            else onDropInto(target);
+            setDragged(null);
           },
         }
       : {};
 
   const row = (e: Entry, parents: Crumb[], depth: number) => {
     const item = toItem(e, parents);
-    const covered = !receives && item.ancestors.some((id) => selected.has(id));
-    const isSelected = selected.has(e.id);
-    const isTarget = receives && isSelected;
-    const greyed = receives && (!e.isFolder || (selected.size > 0 && !isSelected));
+    const covered = !asTarget && item.ancestors.some((id) => ticks.has(id));
+    const isSelected = ticks.has(e.id);
+    const isTarget = asTarget && isSelected;
+    const greyed = asTarget && (!e.isFolder || (ticks.size > 0 && !isSelected));
     const here = [...parents, { id: e.id, name: e.name }];
     const isOpen = e.isFolder && expanded.has(e.id);
     return (
@@ -147,14 +259,19 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
         <div
           draggable={!e.unavailable}
           onDragStart={(ev) => {
-            ev.dataTransfer.effectAllowed = 'copy';
+            ev.dataTransfer.effectAllowed = 'copyMove';
             ev.dataTransfer.setData('text/plain', e.name); // Firefox needs some data
-            onDragItems(!receives && (isSelected || covered) ? [...selected.values()] : [item]);
+            const items = !asTarget && (isSelected || covered) ? [...ticks.values()] : [item];
+            setDragged(items);
+            onDragItems(items);
           }}
-          onDragEnd={() => onDragItems(null)}
+          onDragEnd={() => {
+            setDragged(null);
+            onDragItems(null);
+          }}
           {...(e.isFolder ? dropOn({ id: e.id, path: pathOf(here) }) : {})}
           className={`flex items-center gap-2 pr-3 py-1 hover:bg-slate-800/60 ${
-            canDrop && over === e.id ? 'bg-emerald-900/50 ring-1 ring-inset ring-emerald-500' : isTarget ? 'bg-emerald-950/60' : isSelected || covered ? 'bg-sky-950/50' : ''
+            over === e.id && (canDrop || dragged) ? 'bg-emerald-900/50 ring-1 ring-inset ring-emerald-500' : isTarget ? 'bg-emerald-950/60' : isSelected || covered ? (organize ? 'bg-amber-950/50' : 'bg-sky-950/50') : ''
           }`}
           style={{ paddingLeft: 8 + depth * 20 }}
         >
@@ -172,11 +289,11 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
           )}
           <input
             type="checkbox"
-            className="shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
+            className={`shrink-0 disabled:opacity-30 disabled:cursor-not-allowed ${organize ? 'accent-amber-500' : ''}`}
             title={greyed ? (e.isFolder ? 'Only one folder can receive the files. Untick the other one first.' : 'Files cannot receive other files') : undefined}
-            aria-label={receives && e.isFolder ? `Copy into ${e.name}` : `Select ${e.name}`}
+            aria-label={asTarget && e.isFolder ? `Copy into ${e.name}` : `Select ${e.name}`}
             checked={isSelected || covered}
-            disabled={covered || greyed || !!e.unavailable}
+            disabled={covered || greyed || moving !== null || (!organize && !!e.unavailable)}
             onChange={() => toggleSelect(item)}
           />
           {e.isFolder ? (
@@ -233,7 +350,50 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
           <button className={`${toolBtn} ml-auto`} onClick={() => void refresh()}>
             Refresh
           </button>
+          <button
+            className={`${toolBtn} ${organize ? 'bg-amber-700 hover:bg-amber-600' : ''}`}
+            aria-pressed={organize}
+            title="Move, rename and delete files in this account"
+            onClick={() => {
+              setOrganize(!organize);
+              setMarked(new Map());
+              setMoving(null);
+            }}
+          >
+            {organize ? 'Done' : 'Organize'}
+          </button>
         </div>
+        {organize && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-amber-200">
+            {moving ? (
+              <>
+                <span className="w-full">Moving {count(moving)}. Open the folder to put it in, then press Move here.</span>
+                <button className={`${toolBtn} bg-amber-700 hover:bg-amber-600`} disabled={working} onClick={() => move(moving, { id: currentKey, path: pathOf(crumbs) })}>
+                  Move here
+                </button>
+                <button className={toolBtn} onClick={() => setMoving(null)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <button className={toolBtn} disabled={working} onClick={askNewFolder}>
+                  New folder
+                </button>
+                <button className={toolBtn} disabled={working || marked.size !== 1} onClick={() => askRename([...marked.values()][0]!)}>
+                  Rename
+                </button>
+                <button className={toolBtn} disabled={working || marked.size === 0} onClick={() => setMoving([...marked.values()])}>
+                  Move
+                </button>
+                <button className={`${toolBtn} enabled:bg-red-800 enabled:hover:bg-red-700`} disabled={working || marked.size === 0} onClick={() => askDelete([...marked.values()])}>
+                  Delete
+                </button>
+                <span className="ml-1">{working ? 'Working…' : marked.size === 0 ? 'Tick what to change' : `${marked.size} ticked`}</span>
+              </>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-1 text-sm flex-wrap">
           {crumbs.map((c, i) => (
             <span key={`${i}:${c.id}`} className="flex items-center gap-1 min-w-0">
@@ -258,7 +418,48 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
       >
         {children(currentKey, crumbs, 0)}
       </div>
+      {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} />}
     </div>
+  );
+}
+
+function AskDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
+  const [name, setName] = useState(ask.name ?? '');
+  const typed = name.trim();
+  const ready = ask.name === undefined || (typed !== '' && typed !== ask.name);
+  const run = () => {
+    if (!ready) return;
+    onClose();
+    ask.run(typed);
+  };
+  return (
+    <Dialog
+      title={ask.title}
+      onClose={onClose}
+      actions={
+        <button
+          type="button"
+          className={`px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-40 ${ask.danger ? 'bg-red-700 hover:bg-red-600' : 'bg-sky-600 hover:bg-sky-500'}`}
+          disabled={!ready}
+          onClick={run}
+        >
+          {ask.button}
+        </button>
+      }
+    >
+      {ask.text && <p className="break-words">{ask.text}</p>}
+      {ask.name !== undefined && (
+        <input
+          autoFocus
+          aria-label="Name"
+          maxLength={250}
+          className="w-full bg-slate-800 border border-slate-600 rounded px-3 py-2"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && run()}
+        />
+      )}
+    </Dialog>
   );
 }
 

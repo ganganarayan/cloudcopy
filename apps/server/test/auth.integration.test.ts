@@ -19,6 +19,9 @@ import { SettingsService } from '../src/services/settings.service.js';
 import { AuthService } from '../src/services/auth.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
+import { ProviderRegistry } from '../src/providers/registry.js';
+import { FileIndex } from '../src/services/file-index.service.js';
+import { FilesService } from '../src/services/files.service.js';
 import { TransferEngine } from '../src/engine/engine.js';
 import { buildServer } from '../src/api/server.js';
 import { detectServer } from '../src/api/routes/servers.routes.js';
@@ -76,7 +79,10 @@ beforeAll(async () => {
   const bus = new ProgressBus();
   const metrics = createMetrics();
   auth = new AuthService(config, handle.db);
+  const registry = new ProviderRegistry(config);
+  const index = new FileIndex(handle.db, registry, log);
   app = await buildServer({
+    index, files: new FilesService(handle.db, index, registry, log),
     config, db: handle.db, log, events, flags: new FlagsService(handle.db), metrics,
     accounts: new ProviderAccountService(config, handle.db),
     engine: new TransferEngine(config, handle.db, log, events, bus, metrics),

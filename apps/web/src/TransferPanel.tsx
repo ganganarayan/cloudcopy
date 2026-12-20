@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { api, formatBytes, PROVIDER_NAMES, type Account, type TransferOptions } from './api.js';
+import { api, formatBytes, PROVIDER_NAMES, type Account, type DuplicateReport, type IndexStatus, type TransferOptions } from './api.js';
+import { DuplicateDialog } from './DuplicateDialog.js';
 import { FolderPane, type Selected, type Target } from './FolderPane.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -10,6 +11,9 @@ const PROVIDER: Record<Side, string> = { left: 'mega', right: 'gdrive' };
 
 interface Props {
   accounts: Account[];
+  index: IndexStatus[];
+  /** Files have changed: look at the state of the lists again. */
+  onIndex: () => void;
   options: TransferOptions;
   onOptions: (o: TransferOptions) => void;
   onStarted: () => void;
@@ -17,7 +21,7 @@ interface Props {
 }
 
 /** MEGA on the left, Google Drive on the right. Files go either way: by drag and drop, or with the button. */
-export function TransferPanel({ accounts, options, onOptions, onStarted, onError }: Props) {
+export function TransferPanel({ accounts, index, onIndex, options, onOptions, onStarted, onError }: Props) {
   const [accountId, setAccountId] = useState<Record<Side, string>>({ left: '', right: '' });
   const [selected, setSelected] = useState<Record<Side, Map<string, Selected>>>({ left: new Map(), right: new Map() });
   /** The folder ticked on a side while that side receives. Kept apart, so turning the arrow never mixes the two. */
@@ -26,6 +30,7 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
   const [from, setFrom] = useState<Side>('left');
   const [drag, setDrag] = useState<{ side: Side; items: Selected[] } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [found, setFound] = useState<{ source: Side; items: Selected[]; target: Target; reports: DuplicateReport[] } | null>(null);
 
   const choices = (s: Side) => accounts.filter((a) => a.providerId === PROVIDER[s]);
   const account = (s: Side) => accounts.find((a) => a.id === accountId[s]);
@@ -47,10 +52,25 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
   const canMove = (s: Side) => s === 'left';
   const moving = canMove(from) && options.operation === 'move';
 
-  const start = async (source: Side, items: Selected[], target: Target | null) => {
+  /** Looks for duplicates in the lists of both accounts, and asks what to do with them before anything is copied. */
+  const check = async (source: Side, items: Selected[], target: Target | null) => {
     const src = account(source);
     const dst = account(other(source));
     if (!src || !dst || !target || items.length === 0 || busy) return;
+    setBusy(true);
+    // Without a list the transfer still looks in the destination folder itself.
+    const reports = await api
+      .checkDuplicates({ sourceAccountId: src.id, destAccountId: dst.id, ids: items.map((i) => i.nodeId), destFolderId: target.id })
+      .catch(() => null);
+    setBusy(false);
+    if (reports && reports.length > 0) setFound({ source, items, target, reports });
+    else await start(source, items, target, options);
+  };
+
+  const start = async (source: Side, items: Selected[], target: Target, options: TransferOptions) => {
+    const src = account(source);
+    const dst = account(other(source));
+    if (!src || !dst) return;
     const operation = canMove(source) ? options.operation : 'copy';
     if (
       operation === 'move' &&
@@ -84,7 +104,7 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
   const chosen = [...selected[from].values()];
   const known = chosen.reduce((a, i) => a + (i.size ?? 0), 0);
   const unknown = chosen.some((i) => i.size === undefined);
-  const size = unknown ? `${known > 0 ? `${formatBytes(known)} plus ` : ''}folders whose size Google does not tell` : formatBytes(known);
+  const size = unknown ? `${known > 0 ? `${formatBytes(known)} plus ` : ''}folders that have not been scanned yet` : formatBytes(known);
   const to = other(from);
 
   // Where it goes: the folder ticked on the receiving side, otherwise the one that is open there.
@@ -123,9 +143,20 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
               onFolder={(t) => setFolder((f) => ({ ...f, [s]: t }))}
               onDragItems={(items) => setDrag(items && { side: s, items })}
               receives={s === to}
+              version={index.find((i) => i.accountId === a.id)?.finishedAt ?? null}
+              onIndex={onIndex}
+              onToast={onError}
+              onGone={(ids) => {
+                const keep = (all: Record<Side, Map<string, Selected>>) => ({
+                  ...all,
+                  [s]: new Map([...all[s]].filter(([id, i]) => !ids.includes(id) && !i.ancestors.some((x) => ids.includes(x)))),
+                });
+                setSelected(keep);
+                setInto(keep);
+              }}
               canDrop={drag !== null && drag.side !== s}
               onDropInto={(target) => {
-                if (drag) void start(drag.side, drag.items, target);
+                if (drag) void check(drag.side, drag.items, target);
                 setDrag(null);
               }}
             />
@@ -165,9 +196,9 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
               moving ? 'bg-orange-600 hover:bg-orange-500' : 'bg-sky-600 hover:bg-sky-500'
             }`}
             disabled={chosen.length === 0 || !account(to) || !target || busy}
-            onClick={() => void start(from, chosen, target)}
+            onClick={() => void check(from, chosen, target)}
           >
-            {busy ? 'Starting…' : moving ? 'Move' : 'Transfer'}
+            {busy ? 'Checking…' : moving ? 'Move' : 'Transfer'}
           </button>
         </div>
         {pane('right')}
@@ -194,6 +225,22 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
           </>
         )}
       </p>
+
+      {found && (
+        <DuplicateDialog
+          reports={found.reports}
+          target={found.target.path}
+          policy={options.conflictPolicy}
+          others={found.items.length - found.reports.length}
+          onClose={() => setFound(null)}
+          onGo={(conflictPolicy, leaveOut) => {
+            const twice = new Set(found.reports.map((r) => r.id));
+            const items = leaveOut ? found.items.filter((i) => !twice.has(i.nodeId)) : found.items;
+            setFound(null);
+            void start(found.source, items, found.target, { ...options, conflictPolicy });
+          }}
+        />
+      )}
 
       <div className="mt-5">
         <TransferOptionsPanel value={options} onChange={onOptions} from={name(from)} to={name(to)} canMove={canMove(from)} />
