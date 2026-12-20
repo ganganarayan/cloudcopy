@@ -203,7 +203,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
         {page === 'current' && <CurrentTransfers jobs={jobs} onLog={() => goTo('log')} {...shared} />}
         {page === 'log' && <TransferLog jobs={jobs} {...shared} />}
         {page === 'trash' && <TrashPage accounts={accounts} onToast={say} onChanged={checkIndex} />}
-        {page === 'settings' && <SettingsPage onToast={say} onDefaults={setOptions} />}
+        {page === 'settings' && <SettingsPage email={user.email} onToast={say} onDefaults={setOptions} />}
       </main>
 
       <IndexBar accounts={accounts} status={index} />

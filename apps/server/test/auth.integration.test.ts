@@ -148,6 +148,23 @@ describe('super admin and logins', () => {
     expect((await get('/jobs', c)).statusCode).toBe(401);
   });
 
+  it('changes the password from a signed-in browser and signs out the others', async () => {
+    const login = async (password: string) => post('/auth/login', { email: admin.email, password }, '10.0.0.5');
+    const cookieOf = (r: { headers: Record<string, unknown> }) => String(r.headers['set-cookie']).split(';')[0]!;
+    const set = (password: string, c?: string) =>
+      app.inject({ method: 'PUT', url: '/api/v1/auth/password', payload: { password }, headers: c ? { cookie: c } : {} });
+    const other = cookieOf(await login(admin.password));
+    const next = randomBytes(12).toString('hex');
+    expect((await set(next)).statusCode).toBe(401);
+    expect((await set('short', cookie)).statusCode).toBe(400);
+    expect((await set(next, cookie)).statusCode).toBe(200);
+    expect((await get('/jobs', cookie)).statusCode).toBe(200);
+    expect((await get('/jobs', other)).statusCode).toBe(401);
+    expect((await login(admin.password)).statusCode).toBe(401);
+    expect((await login(next)).statusCode).toBe(200);
+    await set(admin.password, cookie);
+  });
+
   it('stops guessing after 10 failures from one address', async () => {
     for (let i = 0; i < 10; i++) await post('/auth/login', { email: admin.email, password: 'nope' }, '10.0.0.9');
     expect((await post('/auth/login', { email: admin.email, password: admin.password }, '10.0.0.9')).statusCode).toBe(429);

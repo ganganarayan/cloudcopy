@@ -10,7 +10,7 @@ interface SectionProps {
   onToast: (s: string) => void;
 }
 
-export function SettingsPage({ onToast, onDefaults }: SectionProps & { onDefaults: (o: TransferOptions) => void }) {
+export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { email: string; onDefaults: (o: TransferOptions) => void }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,6 +32,7 @@ export function SettingsPage({ onToast, onDefaults }: SectionProps & { onDefault
       {settings.google && <GoogleSection saved={settings.google} onToast={onToast} />}
       <DefaultsSection saved={settings.transferDefaults} onToast={onToast} onDefaults={onDefaults} />
       <McpSection onToast={onToast} />
+      <PasswordSection email={email} onToast={onToast} />
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
       {settings.limits && <ServersSection onToast={onToast} />}
     </div>
@@ -146,6 +147,48 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
             {CHECK[check].text}
           </p>
         )}
+      </form>
+    </Section>
+  );
+}
+
+function PasswordSection({ email, onToast }: SectionProps & { email: string }) {
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api.changePassword(password);
+      setPassword('');
+      onToast('Password changed. Other browsers have been signed out.');
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Section title="Password" text="Set a new password for this Cloud Copy server. You stay signed in here; other browsers are signed out. Connected AI apps stay connected.">
+      <form onSubmit={submit} className="space-y-4">
+        <Labelled label="Email">
+          <input className={input} readOnly name="email" autoComplete="username" value={email} />
+        </Labelled>
+        <Labelled label="New password" hint="At least 12 characters. Use the eye button to check it before you save.">
+          <PasswordInput
+            className={input}
+            name="new-password"
+            autoComplete="new-password"
+            required
+            minLength={12}
+            maxLength={200}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </Labelled>
+        <button className={save} disabled={busy}>
+          {busy ? 'Saving…' : 'Change password'}
+        </button>
       </form>
     </Section>
   );

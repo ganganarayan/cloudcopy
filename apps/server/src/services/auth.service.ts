@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { and, eq, gt, lt, sql } from 'drizzle-orm';
+import { and, eq, gt, lt, ne, sql } from 'drizzle-orm';
 import type { AppConfig } from '../config.js';
 import type { Db } from '../db/client.js';
 import { users, userSessions } from '../db/schema.js';
@@ -176,6 +176,17 @@ export class AuthService {
       )
       .limit(1);
     return row ?? null;
+  }
+
+  /** Signs out every other browser, in case someone else knew the old password. */
+  async setPassword(userId: string, password: string, currentSession: string): Promise<void> {
+    const passwordHash = await hashPassword(password);
+    await this.db.transaction(async (tx) => {
+      await tx.update(users).set({ passwordHash }).where(eq(users.id, userId));
+      await tx
+        .delete(userSessions)
+        .where(and(eq(userSessions.userId, userId), ne(userSessions.tokenHash, sha256(currentSession).toString('hex'))));
+    });
   }
 
   async endSession(token: string): Promise<void> {

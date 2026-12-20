@@ -110,6 +110,16 @@ export function registerAuth(app: FastifyInstance, ctx: AppContext): void {
     return { user };
   });
 
+  // The old password is not asked for: there is no email to reset a forgotten one with,
+  // so a browser that is still signed in is the way back in.
+  app.put('/auth/password', async (req, reply) => {
+    const body = signupBody.pick({ password: true }).safeParse(req.body);
+    if (!body.success) return deny(reply, 400, 'BadRequest', 'Choose a password of 12 to 200 characters');
+    await ctx.auth.setPassword(req.user.id, body.data.password, sessionToken(req)!);
+    ctx.log.info('auth', 'password changed', { userId: req.user.id });
+    return { ok: true };
+  });
+
   app.post('/auth/logout', open, async (req, reply) => {
     const token = sessionToken(req);
     if (token) await ctx.auth.endSession(token);
