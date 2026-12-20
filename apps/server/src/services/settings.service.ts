@@ -38,6 +38,8 @@ export class SettingsService {
   constructor(
     private readonly config: AppConfig,
     private readonly db: Db,
+    /** The transfers run on other machines, so this one's memory sets no limit. */
+    private readonly remote = false,
   ) {
     this.key = Buffer.from(config.CREDENTIALS_KEY, 'base64');
   }
@@ -106,10 +108,16 @@ export class SettingsService {
   }
 
   limits(): EngineLimits & { maxFilesAllowed: number } {
-    const { maxFiles, destDailyCapBytes, memoryBudgetMb, chunkSize } = this.config.engine;
+    const { maxFiles, destDailyCapBytes } = this.config.engine;
+    return { maxFiles, dailyCapGb: destDailyCapBytes / 1e9, maxFilesAllowed: this.maxFilesHere() };
+  }
+
+  private maxFilesHere(): number {
+    if (this.remote) return MAX_FILES;
+    const { memoryBudgetMb, chunkSize } = this.config.engine;
     // Per file: one chunk being sent, one waiting, one being put together, and the download's own buffers.
     const fits = Math.floor((memoryBudgetMb * 1024 * 1024) / (4 * chunkSize));
-    return { maxFiles, dailyCapGb: destDailyCapBytes / 1e9, maxFilesAllowed: Math.max(1, Math.min(MAX_FILES, fits)) };
+    return Math.max(1, Math.min(MAX_FILES, fits));
   }
 
   async saveLimits(value: EngineLimits, by: string): Promise<void> {
@@ -133,7 +141,7 @@ export class SettingsService {
   }
 
   private applyLimits(l: EngineLimits): void {
-    this.config.engine.maxFiles = l.maxFiles;
+    this.config.engine.maxFiles = Math.min(l.maxFiles, this.maxFilesHere()); // a small server does fewer
     this.config.engine.destDailyCapBytes = Math.round(l.dailyCapGb * 1e9);
   }
 

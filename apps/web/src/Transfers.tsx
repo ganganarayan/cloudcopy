@@ -7,6 +7,7 @@ import {
   formatIST,
   formatSpeed,
   PROVIDER_NAMES,
+  SERVER_NAMES,
   type Account,
   type ConflictAction,
   type Job,
@@ -81,7 +82,7 @@ export function CurrentTransfers({ jobs, onLog, ...shared }: Shared & { jobs: Jo
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-semibold">Current Transfers</h2>
-        <p className="text-sm text-slate-400 mt-1">They run on the server. You can close this window and they go on.</p>
+        <p className="text-sm text-slate-400 mt-1">They run on the servers. You can close this window and they go on.</p>
       </div>
       <dl className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {stats.map(([label, value, detail]) => (
@@ -133,6 +134,7 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
         <div className="min-w-0">
           <h3 className="font-medium truncate">{j.name}</h3>
           <p className="text-sm text-slate-400 break-words">{route(shared.accounts, j)}</p>
+          <p className="text-sm text-slate-400">Runs on {SERVER_NAMES[j.server] ?? j.server}</p>
         </div>
         <div className="flex items-center gap-2">
           <span className={`text-xs px-2 py-0.5 rounded ${color}`}>{text}</span>
@@ -237,7 +239,7 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
             <table className="w-full text-sm whitespace-nowrap">
               <thead className="bg-slate-900 text-left text-slate-400">
                 <tr>
-                  {['Started', 'Transfer', 'Files', 'Size', 'Duration', 'Average download', 'Average upload', 'Result'].map((h) => (
+                  {['Started', 'Transfer', 'Server', 'Files', 'Size', 'Duration', 'Average download', 'Average upload', 'Result'].map((h) => (
                     <th key={h} className="px-3 py-2 font-medium">
                       {h}
                     </th>
@@ -259,6 +261,7 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
                           <span className="block text-slate-400 break-words">{route(shared.accounts, j)}</span>
                           {j.error && <span className="block text-red-400 break-words">{j.error}</span>}
                         </td>
+                        <td className="px-3 py-2">{SERVER_NAMES[j.server] ?? j.server}</td>
                         <td className="px-3 py-2">
                           {j.completedFiles} of {j.totalFiles}
                           {j.failedFiles > 0 && <span className="block text-red-400">{j.failedFiles} failed</span>}
@@ -286,7 +289,7 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
                       </tr>
                       {open === j.id && (
                         <tr>
-                          <td colSpan={8} className="px-3 pb-3 whitespace-normal">
+                          <td colSpan={9} className="px-3 pb-3 whitespace-normal">
                             <FileList job={j} live={isActive(j)} {...shared} />
                           </td>
                         </tr>

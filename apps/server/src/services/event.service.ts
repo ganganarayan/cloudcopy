@@ -39,8 +39,13 @@ export class EventService {
       payload: (row.payload ?? {}) as Record<string, unknown>,
       createdAt: row.createdAt,
     };
-    for (const listener of this.listeners) listener(stored);
+    this.deliver(stored);
     return stored;
+  }
+
+  /** Tell the listeners. Also for an event that a transfer server has stored. */
+  deliver(event: StoredEvent): void {
+    for (const listener of this.listeners) listener(event);
   }
 
   /** True when this event type surfaces in the notification bell. */

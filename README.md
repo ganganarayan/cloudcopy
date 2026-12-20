@@ -32,7 +32,7 @@ Prefer your own Postgres? Set `DATABASE_URL` and `CREDENTIALS_KEY` (see `.env.ex
 
 - MEGA (session-only auth — password never stored) and Google Drive (OAuth, resumable uploads) provider adapters.
 - Streaming transfer engine: bounded chunks, per-chunk checkpoints, **resume after restart** from `committed_offset`, exponential-backoff retries, MEGA→Drive md5 verification.
-- Settings page: Google client ID and secret (encrypted, shown as first and last 4 characters), transfer defaults, files at once, daily upload limit, other servers.
+- Settings page: Google client ID and secret (encrypted, shown as first and last 4 characters), transfer defaults, files at once, daily upload limit.
 - If a file already exists: skip, skip if the size matches, update older files, replace, keep both, or ask for each file.
 - MCP server at `/mcp` for Claude and other AI apps: browse, check for duplicates, start and follow transfers. Sign-in with OAuth, the address and the connected apps are under **Settings**.
 - Dual-pane browser UI, live progress over WebSocket, pause/resume/cancel/retry, notification bell.
@@ -55,6 +55,14 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 ## Deploy (Railway)
 
 `Dockerfile` + `railway.toml` build a single service that serves the API and the built web app on one origin. Add a Railway **PostgreSQL** plugin (injects `DATABASE_URL`) and set `CREDENTIALS_KEY`, `PUBLIC_URL`. The Google client ID and secret go into the app's Settings page. For "runs while my PC is off", use a paid always-on service.
+
+### Transfer servers
+
+There is one app with one address, one sign-in and one database: the one on Railway. It never carries file data. The files go from cloud to cloud through a transfer server, a small machine at Google Cloud or Oracle Cloud, chosen under **Run transfers on** for each new transfer.
+
+- A transfer server is the same program with `TRANSFER_SERVER=google` or `oracle`. It has no web address: it connects to the app's database, takes the transfers marked for it and reports back. PostgreSQL LISTEN/NOTIFY makes that quick; a lost message only costs a few seconds.
+- Set up or update one with [deploy/transfer-server.sh](deploy/transfer-server.sh). `NAME` (staging, production) lets one machine serve both. Update the app first, then the transfer servers, because the app changes the database.
+- In development (`npm run dev`) the app carries the transfers itself.
 
 ## Monorepo
 

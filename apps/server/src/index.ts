@@ -16,13 +16,48 @@ import { FilesService } from './services/files.service.js';
 import { ProgressBus } from './realtime/bus.js';
 import { TransferEngine } from './engine/engine.js';
 import { buildServer } from './api/server.js';
+import { listenSignals, sendSignals, type NewsSignal, type WorkSignal } from './realtime/signals.js';
+import { startWorker } from './worker.js';
 
-// Boot order: config → migrate → seed → recover(engine.start) → listen → pump.
+// The same program in two roles. With TRANSFER_SERVER set it carries transfers and nothing else.
+// Without it, it is the app: pages, sign-in, lists and the database, and no file data.
+// Boot order of the app: config → migrate → seed → listen.
 const config = loadConfig();
 const { db, pool } = createDb(config.DATABASE_URL);
 const log = new LogService(db, { level: config.LOG_LEVEL });
 
-try {
+function onShutdown(stop: () => Promise<void>): void {
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info('system', 'shutting down', { signal });
+    try {
+      await stop();
+      await log.close();
+      await pool.end();
+      process.exit(0);
+    } catch (err) {
+      console.error('shutdown error', err);
+      process.exit(1);
+    }
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+}
+
+async function runTransferServer(server: NonNullable<typeof config.TRANSFER_SERVER>): Promise<void> {
+  // The app looks after the structure of the database, this process only uses it.
+  const settings = new SettingsService(config, db);
+  const warning = await settings.load();
+  if (warning) log.warn('system', warning);
+  const events = new EventService(db);
+  const bus = new ProgressBus();
+  const engine = new TransferEngine(config, db, log, events, bus, createMetrics(), new ProviderRegistry(config), { kind: 'server', name: server });
+  onShutdown(await startWorker(server, { config, db, log, events, bus, engine, settings }));
+}
+
+async function runApp(): Promise<void> {
   await runMigrations(db);
   await seedProviders(db);
   log.info('system', 'migrations applied, provider catalog seeded');
@@ -35,7 +70,9 @@ try {
   }
 
   // Before anything that reads the config: saved settings win over environment variables.
-  const settings = new SettingsService(config, db);
+  // In development there are no transfer servers, so the app does their work too.
+  const remote = config.NODE_ENV === 'production';
+  const settings = new SettingsService(config, db, remote);
   const settingsWarning = await settings.load();
   if (settingsWarning) log.warn('system', settingsWarning);
 
@@ -45,7 +82,9 @@ try {
   const bus = new ProgressBus();
   const registry = new ProviderRegistry(config);
   const accounts = new ProviderAccountService(config, db);
-  const engine = new TransferEngine(config, db, log, events, bus, metrics, registry);
+  const tell = (s: WorkSignal) =>
+    void sendSignals(db, 'work', [s]).catch((err: Error) => log.warn('system', 'transfer servers not told', { err: err.message }));
+  const engine = new TransferEngine(config, db, log, events, bus, metrics, registry, remote ? { kind: 'app', tell } : { kind: 'all' });
 
   const index = new FileIndex(db, registry, log);
   const files = new FilesService(db, index, registry, log);
@@ -69,31 +108,29 @@ try {
   });
 
   const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files });
+  const stopListening = remote
+    ? listenSignals<NewsSignal>(config.DATABASE_URL, 'news', (n) => {
+        if (n.k === 'bus') bus.publish(n.event);
+        else if (n.k === 'live') engine.heard(n.server, n.jobs);
+        else events.deliver({ ...n.event, createdAt: new Date(n.event.createdAt) });
+      })
+    : async () => {};
   await engine.start();
   await app.listen({ host: config.HOST, port: config.PORT });
   files.start();
   void index.start().catch((err: Error) => log.warn('system', 'file lists not started', { err: err.message }));
   log.info('system', 'server listening', { host: config.HOST, port: config.PORT });
 
-  let shuttingDown = false;
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    log.info('system', 'shutting down', { signal });
-    try {
-      files.stop();
-      await engine.stop();
-      await app.close();
-      await log.close();
-      await pool.end();
-      process.exit(0);
-    } catch (err) {
-      console.error('shutdown error', err);
-      process.exit(1);
-    }
-  };
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
-  process.on('SIGINT', () => void shutdown('SIGINT'));
+  onShutdown(async () => {
+    files.stop();
+    await stopListening();
+    await engine.stop();
+    await app.close();
+  });
+}
+
+try {
+  await (config.TRANSFER_SERVER ? runTransferServer(config.TRANSFER_SERVER) : runApp());
 } catch (err) {
   log.pino.fatal({ err }, 'boot failed');
   await log.close().catch(() => {});

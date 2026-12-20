@@ -182,7 +182,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
 
         <section>
           <h2 className="text-sm font-semibold text-slate-400 uppercase mb-3">Transfer</h2>
-          <ServerPicker onSettings={user.role === 'super_admin' ? () => goTo('settings') : undefined} />
+          <ServerPicker onError={say} />
           <TransferPanel
             accounts={accounts}
             index={index}

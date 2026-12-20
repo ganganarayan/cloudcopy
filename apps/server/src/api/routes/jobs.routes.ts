@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AppContext } from '../server.js';
 import { jobFiles, jobs, providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
+import { SERVER_LABELS, TRANSFER_SERVERS, TransferServers } from '../../services/transfer-servers.service.js';
 
 const selectionEntry = z.object({
   nodeId: z.string(),
@@ -20,11 +21,15 @@ const createJobBody = z.object({
   destFolderPath: z.string().optional(),
   mode: z.enum(['copy', 'mirror', 'incremental', 'update_only']).optional(),
   options: transferOptionsSchema.optional(),
+  /** Left out: the one the user has chosen in the app. */
+  server: z.enum(TRANSFER_SERVERS).optional(),
 });
 
 const notFound = { statusCode: 404, error: 'NotFound', message: 'job not found' };
 
 export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
+  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers);
+
   async function ownJob(userId: string, id: string) {
     const rows = await ctx.db
       .select()
@@ -44,7 +49,15 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
     if (owned.length !== wanted.length) {
       return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     }
-    const id = await ctx.engine.createJob({ userId: req.user.id, ...body });
+    const server = body.server ?? (await servers.selected(req.user.id));
+    if (!(await servers.list()).some((s) => s.kind === server && s.online)) {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        message: `${SERVER_LABELS[server]} is not connected right now. Choose the other server under "Run transfers on", or try again in a minute.`,
+      });
+    }
+    const id = await ctx.engine.createJob({ userId: req.user.id, ...body, server });
     return reply.status(201).send({ id });
   });
 
@@ -143,6 +156,7 @@ function jobSummary(j: typeof jobs.$inferSelect) {
   return {
     id: j.id,
     name: j.name,
+    server: j.server,
     sourceAccountId: j.sourceAccountId,
     destAccountId: j.destAccountId,
     destFolderPath: j.destFolderPath,

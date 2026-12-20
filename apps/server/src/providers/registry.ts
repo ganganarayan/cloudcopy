@@ -15,6 +15,7 @@ export interface AccountRow {
 export interface IProviderRegistry {
   connect(account: AccountRow): Promise<CloudProvider>;
   invalidate(accountId: string): void;
+  invalidateAll?(): void;
 }
 
 export function googleOAuthConfig(config: AppConfig): GoogleOAuthConfig {
@@ -89,5 +90,9 @@ export class ProviderRegistry implements IProviderRegistry {
 
   invalidate(accountId: string): void {
     this.cache.delete(accountId);
+  }
+
+  invalidateAll(): void {
+    this.cache.clear();
   }
 }

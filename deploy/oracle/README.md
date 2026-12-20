@@ -1,5 +1,9 @@
 # Cloud Copy on Oracle Cloud (free egress)
 
+> This sets up a complete, separate copy of the app with its own address and sign-in.
+> The normal setup is one app on Railway with transfer servers behind it: see
+> "Transfer servers" in the main README and deploy/transfer-server.sh.
+
 Run Cloud Copy on an Oracle Cloud Always Free VM so the 3 TB MEGA to Google
 Drive transfer uses Oracle's free egress (about 10 TB per month) instead of
 billed Railway egress. The app is identical to the Railway build: streaming,

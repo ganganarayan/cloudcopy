@@ -353,6 +353,8 @@ export const jobs = pgTable(
       .notNull()
       .references(() => providerAccounts.id),
     name: text('name').notNull(),
+    /** The transfer server that carries it: 'google' or 'oracle'. */
+    server: text('server').notNull().default('google'),
     state: jobStateEnum('state').notNull().default('queued'),
     mode: jobModeEnum('mode').notNull().default('copy'),
     /** [{nodeId, path, isFolder}] chosen in the dual-pane UI. */
@@ -602,6 +604,13 @@ export const settings = pgTable('settings', {
   value: jsonb('value').notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   updatedBy: uuid('updated_by').references(() => users.id),
+});
+
+/** Machines that carry transfers. Each one reports here every few seconds. */
+export const transferServers = pgTable('transfer_servers', {
+  kind: text('kind').primaryKey(), // 'google', 'oracle'
+  commit: text('commit'),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull(),
 });
 
 /** AI apps (MCP) that a user has let in. Tokens are stored as hashes only. */

@@ -4,6 +4,7 @@ import type { AppContext } from '../api/server.js';
 import { jobFiles } from '../db/schema.js';
 import { CONFLICT_POLICIES, type TransferOptions } from '../engine/options.js';
 import type { DuplicateReport } from '../services/files.service.js';
+import { TRANSFER_SERVERS } from '../services/transfer-servers.service.js';
 import { formatBytes, formatIST } from './format.js';
 
 /** Calls the app's own API as the user, so every check there holds here too. Throws its message. */
@@ -48,6 +49,7 @@ interface ApiJob {
   name: string;
   destFolderPath: string | null;
   state: string;
+  server: string;
   totalFiles: number;
   totalBytes: number;
   transferredBytes: number;
@@ -83,6 +85,7 @@ const summary = (j: ApiJob) => ({
   id: j.id,
   name: j.name,
   state: j.state,
+  runs_on: j.server,
   destination: j.destFolderPath,
   files: {
     total: j.totalFiles,
@@ -253,6 +256,7 @@ export const tools: Tool[] = [
             'overwrite: always replace, the old one goes to the trash. rename: keep both. ask: wait for a choice per file (resolve_conflicts). ' +
             "Left out: the user's own default from Settings.",
         ),
+      run_on: z.enum(TRANSFER_SERVERS).optional().describe('Server that carries the transfer. Left out: the one chosen in the app.'),
     }),
     kind: 'careful',
     run: async (a, call, ctx) => {
@@ -284,6 +288,7 @@ export const tools: Tool[] = [
         destFolderId: a.destination_folder_id,
         destFolderPath: [to.label, into].filter(Boolean).join('/'),
         options,
+        server: a.run_on,
       });
       return { transfer_id: id, items: chosen.map((c) => c.path), destination: into || TOP, options_used: options };
     },

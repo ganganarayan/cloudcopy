@@ -55,6 +55,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     // Connected Drives hold on to the old keys for a while. Let them pick up the new ones.
     const drives = await ctx.db.select({ id: providerAccounts.id }).from(providerAccounts).where(eq(providerAccounts.providerId, 'gdrive'));
     for (const d of drives) ctx.engine.getRegistry().invalidate(d.id);
+    ctx.engine.settingsChanged();
     ctx.log.info('auth', 'Google client settings saved', { by: req.user.id });
     return { google: settings.google(), check: await settings.checkGoogle() };
   });
@@ -66,6 +67,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       .safeParse(req.body);
     if (!b.success) return bad(reply, `Choose 1 to ${allowed} files at once, and a daily limit of 1 to 750 GB`);
     await settings.saveLimits(b.data, req.user.id);
+    ctx.engine.settingsChanged();
     return { limits: settings.limits() };
   });
 }

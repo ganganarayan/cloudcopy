@@ -71,6 +71,13 @@
       "when": 1797757308984,
       "tag": "0009_mcp_connections",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797761111900,
+      "tag": "0010_transfer_servers",
+      "breakpoints": true
     }
   ]
 }

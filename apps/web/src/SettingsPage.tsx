@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, type GoogleCheck, type McpStatus, type ServerList, type Settings, type TransferOptions } from './api.js';
+import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -34,7 +34,6 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       <McpSection onToast={onToast} />
       <PasswordSection email={email} onToast={onToast} />
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
-      {settings.limits && <ServersSection onToast={onToast} />}
     </div>
   );
 }
@@ -315,39 +314,6 @@ function LimitsSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
         </div>
         <button className={save}>Save limits</button>
       </form>
-    </Section>
-  );
-}
-
-function ServersSection({ onToast }: SectionProps) {
-  const [list, setList] = useState<ServerList | null>(null);
-  useEffect(() => {
-    api.listServers().then(setList).catch(() => {});
-  }, []);
-  const others = list?.servers.filter((s) => s.kind !== list.current) ?? [];
-  if (others.length === 0) return null;
-
-  const submit = async (e: FormEvent<HTMLFormElement>, kind: string) => {
-    e.preventDefault();
-    try {
-      setList(await api.saveServer(kind, String(new FormData(e.currentTarget).get('url'))));
-      onToast('Server address saved');
-    } catch (err) {
-      onToast((err as Error).message);
-    }
-  };
-  return (
-    <Section title="Other servers" text="Addresses of your other Cloud Copy servers, for the Run transfers on menu.">
-      {others.map((s) => (
-        <form key={s.kind} onSubmit={(e) => void submit(e, s.kind)} className="flex flex-wrap items-end gap-2">
-          <div className="flex-1 min-w-60">
-            <Labelled label={s.label}>
-              <input className={input} name="url" type="url" required placeholder="https://" defaultValue={s.url ?? ''} />
-            </Labelled>
-          </div>
-          <button className={save}>Save address</button>
-        </form>
-      ))}
     </Section>
   );
 }

@@ -50,7 +50,7 @@ export function registerAccountRoutes(app: FastifyInstance, ctx: AppContext): vo
 
   app.delete('/accounts/:id', async (req) => {
     const { id } = req.params as { id: string };
-    if (await ctx.accounts.remove(req.user.id, id)) ctx.engine.getRegistry().invalidate(id);
+    if (await ctx.accounts.remove(req.user.id, id)) ctx.engine.forgetAccount(id);
     return { ok: true };
   });
 }

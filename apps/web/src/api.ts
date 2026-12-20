@@ -26,6 +26,8 @@ export const PROVIDER_NAMES: Record<string, string> = { mega: 'MEGA', gdrive: 'G
 export interface Job {
   id: string;
   name: string;
+  /** The server that carries it. */
+  server: string;
   sourceAccountId: string;
   destAccountId: string;
   destFolderPath: string | null;
@@ -174,10 +176,12 @@ export class ApiError extends Error {
   }
 }
 
+export const SERVER_NAMES: Record<string, string> = { google: 'Google Cloud', oracle: 'Oracle Cloud' };
+
 export interface ServerList {
-  /** The cloud this copy of the app runs on, when it is one of the known ones. */
-  current: string | null;
-  servers: { kind: string; label: string; url: string | null }[];
+  /** Where this user's new transfers run. */
+  selected: string;
+  servers: { kind: string; label: string; online: boolean; lastSeenAt: string | null; commit: string | null }[];
 }
 
 /** Fired when the server no longer recognises this browser's session. */
@@ -246,8 +250,7 @@ export const api = {
     fetch(`${base}/users/${id}/${action}`, { method: 'POST' }).then((r) => json(r)),
   logout: () => fetch(`${base}/auth/logout`, { method: 'POST' }).then((r) => json(r)),
   listServers: () => fetch(`${base}/servers`).then((r) => json<ServerList>(r)),
-  saveServer: (kind: string, url: string) =>
-    putJson(`/servers/${kind}`, { url }).then((r) => json<ServerList>(r)),
+  selectServer: (kind: string) => putJson('/servers/selected', { kind }).then((r) => json<ServerList>(r)),
   listAccounts: () => fetch(`${base}/accounts`).then((r) => json<{ accounts: Account[] }>(r)).then((d) => d.accounts),
   addMega: (email: string, password: string, label = '') =>
     fetch(`${base}/accounts/mega`, {

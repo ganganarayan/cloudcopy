@@ -1,0 +1,26 @@
+# systemd unit of a transfer server. Installed by transfer-server.sh.
+# %i names the app it works for, for example "staging" or "production", so one
+# machine can serve both. After a crash or reboot every file goes on from its
+# last checkpoint.
+
+[Unit]
+Description=Cloud Copy transfer server (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudcopy
+WorkingDirectory=/opt/cloudcopy-%i
+EnvironmentFile=/etc/cloudcopy/%i.env
+ExecStart=/usr/bin/node apps/server/dist/index.js
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cloudcopy-%i
+
+[Install]
+WantedBy=multi-user.target

@@ -1,60 +1,70 @@
 import { useEffect, useState } from 'react';
 import { api, type ServerList } from './api.js';
 
-/** Choose which cloud server runs the transfer. Switching opens that server's own copy of the app. */
-export function ServerPicker({ onSettings }: { onSettings?: () => void }) {
+const REFRESH_MS = 15_000;
+
+/** Choose which server carries the transfers. The app, its address and the accounts stay the same. */
+export function ServerPicker({ onError }: { onError: (message: string) => void }) {
   const [list, setList] = useState<ServerList | null>(null);
-  const [missing, setMissing] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    api.listServers().then(setList).catch(() => {});
-  }, []);
+    if (saving) return; // an answer from before the choice would undo it on the screen
+    let current = true;
+    const load = () => void api.listServers().then((l) => current && setList(l)).catch(() => {});
+    load();
+    const t = setInterval(load, REFRESH_MS);
+    return () => {
+      current = false;
+      clearInterval(t);
+    };
+  }, [saving]);
 
   if (!list) return null;
-  const missingServer = list.servers.find((s) => s.kind === missing);
+  const selected = list.servers.find((s) => s.kind === list.selected);
 
-  const choose = (kind: string) => {
-    setMissing(null);
-    if (!kind || kind === list.current) return;
-    const server = list.servers.find((s) => s.kind === kind);
-    if (server?.url) location.href = server.url;
-    else setMissing(kind);
+  const choose = async (kind: string) => {
+    const before = list;
+    setList({ ...list, selected: kind });
+    setSaving(true);
+    try {
+      setList(await api.selectServer(kind));
+    } catch (e) {
+      setList(before);
+      onError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div className="mb-4 space-y-2">
-      <div className="flex flex-wrap items-center gap-3">
+    <div className="mb-4 space-y-1">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <label htmlFor="transfer-server" className="text-sm text-slate-400">
           Run transfers on
         </label>
         <select
           id="transfer-server"
           className="bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm"
-          value={missing ?? list.current ?? ''}
-          onChange={(e) => choose(e.target.value)}
+          value={list.selected}
+          disabled={saving}
+          onChange={(e) => void choose(e.target.value)}
         >
-          {!list.current && <option value="">This server</option>}
           {list.servers.map((s) => (
             <option key={s.kind} value={s.kind}>
               {s.label}
-              {s.kind === list.current ? ' (in use now)' : s.url ? '' : ' (not set up yet)'}
+              {s.online ? '' : ' (not connected)'}
             </option>
           ))}
         </select>
-        <span className="text-xs text-slate-500">Each server has its own sign-in, accounts and transfers.</span>
+        {selected && (
+          <span role="status" className="text-sm flex items-center gap-1.5 text-slate-300">
+            <span aria-hidden="true">{selected.online ? '🟢' : '🟡'}</span>
+            {selected.online ? 'Connected' : 'Not connected right now'}
+          </span>
+        )}
       </div>
-      {missingServer && (
-        <div className="rounded-lg border border-slate-700 bg-slate-900 p-3 text-sm space-y-2">
-          <p>
-            {missingServer.label} has no server address yet. Transfers still run on this server.
-          </p>
-          {onSettings && (
-            <button className="px-3 py-1.5 rounded bg-slate-700 hover:bg-slate-600" onClick={onSettings}>
-              Add its address in Settings
-            </button>
-          )}
-        </div>
-      )}
+      <p className="text-xs text-slate-400">For new transfers. Files go straight from cloud to cloud through this server.</p>
     </div>
   );
 }

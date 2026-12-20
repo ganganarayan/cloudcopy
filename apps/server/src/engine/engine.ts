@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, notInArray, or, sql } from 'drizzle-orm';
 import pLimit from 'p-limit';
 import { ProviderError, type ChunkResult, type CloudObject, type CloudProvider, type UploadSession } from '@cloudcopy/provider-sdk';
 import type { JobMode, JobState } from '@cloudcopy/shared';
@@ -12,6 +12,8 @@ import type { EventService } from '../services/event.service.js';
 import type { Metrics } from '../observability/metrics.js';
 import { ProviderRegistry, type AccountRow, type IProviderRegistry } from '../providers/registry.js';
 import type { ProgressBus } from '../realtime/bus.js';
+import type { Live, WorkSignal } from '../realtime/signals.js';
+import type { TransferServer } from '../services/transfer-servers.service.js';
 import { withRetry } from './retry.js';
 import { scanSelection, type ScannedFile, type SelectionEntry } from './scan.js';
 import { parseTransferOptions, type TransferOptions } from './options.js';
@@ -26,6 +28,11 @@ const MAX_RESTARTS = 10;
 /** Speed is measured over this much time. */
 const SPEED_WINDOW_MS = 30_000;
 const POLL_INTERVAL_MS = 2000;
+/** What a transfer server last said about its speed is shown for this long. */
+const LIVE_MS = 10_000;
+/** How often a transfer server looks for work that an interrupted database connection left half done. */
+const TIDY_MS = 60_000;
+const UNPLANNED: JobState[] = ['queued', 'preparing', 'scanning', 'planning'];
 /** How often the average speeds are saved. */
 const PACE_SAVE_MS = 5000;
 const INSERT_BATCH = 1000;
@@ -46,7 +53,18 @@ export interface CreateJobInput {
   destFolderPath?: string;
   mode?: JobMode;
   options?: Record<string, unknown>;
+  server?: TransferServer;
 }
+
+/**
+ * all: plans and carries every transfer in this process (development and tests).
+ * app: the web app. Keeps the transfers in the database and tells the servers; no file data passes through.
+ * server: a transfer server. Carries only the transfers marked for it.
+ */
+export type EngineRole =
+  | { kind: 'all' }
+  | { kind: 'app'; tell: (signal: WorkSignal) => void }
+  | { kind: 'server'; name: TransferServer };
 
 /** Split a Readable into fixed-size chunks (last chunk may be smaller). */
 async function* chunkStream(stream: Readable, chunkSize: number): AsyncGenerator<Buffer> {
@@ -99,6 +117,11 @@ export class TransferEngine {
   private readonly meters = new Map<string, { since: number; sent: { at: number; bytes: number }[] }>();
   /** jobId -> time spent downloading and uploading, not yet saved. */
   private readonly pace = new Map<string, { down: LegClock; up: LegClock; savedAt: number }>();
+  /** Jobs whose files are being listed here. */
+  private readonly preparing = new Set<string>();
+  private tidiedAt = Date.now();
+  /** In the app: what each transfer server last said. */
+  private readonly reported = new Map<string, { at: number; jobs: Live }>();
 
   /** Lists the source from the database where that is possible. Set at start-up. */
   sourceLister?: (accountId: string) => Promise<Pick<CloudProvider, 'listFiles' | 'listFolders' | 'getMetadata'> | null>;
@@ -111,6 +134,7 @@ export class TransferEngine {
     private readonly bus: ProgressBus,
     private readonly metrics: Metrics,
     registry?: IProviderRegistry,
+    private readonly role: EngineRole = { kind: 'all' },
   ) {
     this.registry = registry ?? new ProviderRegistry(config);
     this.limit = pLimit(config.engine.maxFiles);
@@ -120,10 +144,112 @@ export class TransferEngine {
     return this.registry;
   }
 
+  /** False in the web app, where other machines do it. */
+  get carriesTransfers(): boolean {
+    return this.role.kind !== 'app';
+  }
+
+  private tell(signal: WorkSignal): void {
+    if (this.role.kind === 'app') this.role.tell(signal);
+  }
+
+  /** The jobs this process is responsible for. Undefined: all of them. */
+  private get mine() {
+    return this.role.kind === 'server' ? eq(jobs.server, this.role.name) : undefined;
+  }
+
+  /** A message from the app to this transfer server. */
+  handle(s: WorkSignal): void {
+    if (s.op === 'look') void this.look();
+    else if (s.op === 'stop') this.stopFiles(s);
+    else if (s.op === 'forget') this.registry.invalidate(s.accountId);
+    else if (s.op === 'date') {
+      void this.getJob(s.jobId)
+        .then((job) => (job && this.role.kind === 'server' && job.server === this.role.name ? this.dateFolders(s.jobId) : undefined))
+        .catch(() => {}); // done at the next start
+    }
+  }
+
+  forgetAccount(accountId: string): void {
+    this.registry.invalidate(accountId);
+    this.tell({ op: 'forget', accountId });
+  }
+
+  forgetAll(): void {
+    this.registry.invalidateAll?.();
+  }
+
+  settingsChanged(): void {
+    this.tell({ op: 'settings' });
+  }
+
+  private stopFiles(which: { jobId?: string; fileId?: string }): void {
+    for (const [id, e] of this.active) if (id === which.fileId || e.jobId === which.jobId) e.ac.abort();
+    this.tell({ op: 'stop', jobId: which.jobId, fileId: which.fileId });
+  }
+
+  /** On a transfer server: do what the database says, also when a message from the app got lost. */
+  private async look(): Promise<void> {
+    if (this.role.kind === 'server' && this.running) {
+      try {
+        const fresh = await this.db.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.state, 'queued'), this.mine));
+        for (const { id } of fresh) this.prepare(id);
+        if (Date.now() - this.tidiedAt > TIDY_MS) {
+          this.tidiedAt = Date.now();
+          await this.tidy();
+        }
+        if (this.active.size > 0) {
+          const unwanted = await this.db
+            .select({ id: jobFiles.id })
+            .from(jobFiles)
+            .innerJoin(jobs, eq(jobs.id, jobFiles.jobId))
+            .where(
+              and(
+                inArray(jobFiles.id, [...this.active.keys()]),
+                or(inArray(jobs.state, ['paused', 'cancelled']), eq(jobFiles.paused, true), eq(jobFiles.state, 'cancelled')),
+              ),
+            );
+          for (const { id } of unwanted) this.active.get(id)?.ac.abort();
+        }
+      } catch {
+        /* the pump below reports it, and the next look tries again */
+      }
+    }
+    await this.pump();
+  }
+
+  /**
+   * The database is on another machine here, so it can be away just when a file or job ends.
+   * Puts such work back in line, which otherwise only a restart would do.
+   */
+  private async tidy(): Promise<void> {
+    await this.db
+      .update(jobFiles)
+      .set({ claimedBy: null, state: 'pending', updatedAt: new Date() })
+      .where(
+        and(
+          inArray(jobFiles.state, ['downloading', 'uploading']),
+          inArray(jobFiles.jobId, this.db.select({ id: jobs.id }).from(jobs).where(this.mine)),
+          this.active.size > 0 ? notInArray(jobFiles.id, [...this.active.keys()]) : undefined,
+          sql`${jobFiles.claimHeartbeatAt} < now() - interval '2 minutes'`, // not one that is being claimed right now
+        ),
+      );
+    const open = await this.db
+      .select({ id: jobs.id, userId: jobs.userId, state: jobs.state })
+      .from(jobs)
+      .where(and(inArray(jobs.state, [...UNPLANNED, 'running']), this.mine));
+    for (const job of open) {
+      if (this.preparing.has(job.id)) continue;
+      if (job.state === 'running') await this.maybeFinishJob(job.id, job.userId);
+      else this.prepare(job.id);
+    }
+  }
+
   async start(): Promise<void> {
+    if (this.role.kind === 'app') return;
     this.running = true;
     await this.recover();
-    this.poll = setInterval(() => void this.pump(), POLL_INTERVAL_MS);
+    this.poll = setInterval(() => void this.look(), POLL_INTERVAL_MS);
     this.poll.unref();
     void this.pump();
     this.log.info('engine', 'engine started', { workerId: this.workerId, maxFiles: this.config.engine.maxFiles });
@@ -131,6 +257,7 @@ export class TransferEngine {
   }
 
   async stop(): Promise<void> {
+    if (this.role.kind === 'app') return;
     this.running = false;
     if (this.poll) clearInterval(this.poll);
     for (const e of this.active.values()) e.ac.abort();
@@ -144,7 +271,12 @@ export class TransferEngine {
     const reset = await this.db
       .update(jobFiles)
       .set({ claimedBy: null, state: 'pending', updatedAt: new Date() })
-      .where(inArray(jobFiles.state, ['downloading', 'uploading']))
+      .where(
+        and(
+          inArray(jobFiles.state, ['downloading', 'uploading']),
+          this.mine && inArray(jobFiles.jobId, this.db.select({ id: jobs.id }).from(jobs).where(this.mine)),
+        ),
+      )
       .returning({ id: jobFiles.id });
     if (reset.length > 0) {
       this.log.warn('engine', 'recovered in-flight files after restart', { count: reset.length });
@@ -154,19 +286,19 @@ export class TransferEngine {
     await this.db
       .update(jobs)
       .set({ state: 'running', updatedAt: new Date() })
-      .where(inArray(jobs.state, ['retrying']));
+      .where(and(inArray(jobs.state, ['retrying']), this.mine));
     // Jobs stopped while their files were still being listed: nothing is stored yet, so list again.
     const unplanned = await this.db
       .select({ id: jobs.id })
       .from(jobs)
-      .where(inArray(jobs.state, ['queued', 'preparing', 'scanning', 'planning']));
+      .where(and(inArray(jobs.state, UNPLANNED), this.mine));
     for (const { id } of unplanned) this.prepare(id);
     // Finished jobs whose folder dates were cut short by a stop or an outage.
     const undated = await this.db
       .selectDistinct({ id: jobs.id })
       .from(jobs)
       .innerJoin(jobFolders, and(eq(jobFolders.jobId, jobs.id), isNull(jobFolders.datedAt)))
-      .where(inArray(jobs.state, ['completed', 'failed']));
+      .where(and(inArray(jobs.state, ['completed', 'failed']), this.mine));
     for (const { id } of undated) void this.dateFolders(id);
   }
 
@@ -178,6 +310,7 @@ export class TransferEngine {
       .values({
         userId: input.userId,
         name: input.name,
+        server: input.server,
         sourceAccountId: input.sourceAccountId,
         destAccountId: input.destAccountId,
         sourceSelection: input.sourceSelection,
@@ -195,16 +328,27 @@ export class TransferEngine {
   }
 
   private prepare(jobId: string): void {
-    void this.prepareJob(jobId).catch((err) => {
-      this.log.error('engine', 'prepareJob failed', { err: (err as Error).message }, { jobId });
-      this.failJob(jobId, (err as Error).message).catch((again: unknown) =>
-        this.log.error('engine', 'job could not be marked failed', { err: String(again) }, { jobId }),
-      );
-    });
+    if (this.role.kind === 'app') return this.tell({ op: 'look' });
+    if (this.preparing.has(jobId)) return;
+    this.preparing.add(jobId);
+    void this.prepareJob(jobId)
+      .catch((err) => {
+        this.log.error('engine', 'prepareJob failed', { err: (err as Error).message }, { jobId });
+        return this.failJob(jobId, (err as Error).message);
+      })
+      .catch((again: unknown) => this.log.error('engine', 'job could not be marked failed', { err: String(again) }, { jobId }))
+      .finally(() => this.preparing.delete(jobId));
   }
 
   /** What a job is doing right now: bytes per second, and how many files are on their way. */
   live(jobId: string): { speedBps: number; activeFiles: number } {
+    if (this.role.kind === 'app') {
+      for (const r of this.reported.values()) {
+        const job = r.jobs[jobId];
+        if (job && Date.now() - r.at < LIVE_MS) return job;
+      }
+      return { speedBps: 0, activeFiles: 0 };
+    }
     const activeFiles = [...this.active.values()].filter((e) => e.jobId === jobId).length;
     const meter = this.meters.get(jobId);
     if (!meter || activeFiles === 0) return { speedBps: 0, activeFiles };
@@ -213,6 +357,17 @@ export class TransferEngine {
     const bytes = meter.sent.reduce((a, s) => a + s.bytes, 0);
     const span = Math.max(1000, Math.min(SPEED_WINDOW_MS, now - meter.since));
     return { speedBps: Math.round((bytes * 1000) / span), activeFiles };
+  }
+
+  /** The same for every job with files on their way, to send to the app. */
+  liveJobs(): Live {
+    const ids = new Set([...this.active.values()].map((e) => e.jobId));
+    return Object.fromEntries([...ids].map((id) => [id, this.live(id)]));
+  }
+
+  /** In the app: a transfer server tells how its jobs go. */
+  heard(server: string, live: Live): void {
+    this.reported.set(server, { at: Date.now(), jobs: live });
   }
 
   private paceOf(jobId: string) {
@@ -242,7 +397,7 @@ export class TransferEngine {
 
   private async prepareJob(jobId: string): Promise<void> {
     const job = await this.getJob(jobId);
-    if (!job) return;
+    if (!job || !UNPLANNED.includes(job.state)) return; // planned or cancelled meanwhile
     const opts = parseTransferOptions(job.options);
     await this.setJobState(jobId, 'preparing');
     await this.setJobState(jobId, 'scanning');
@@ -353,6 +508,10 @@ export class TransferEngine {
    * Failures are logged, never fail the job, and are tried again at the next start.
    */
   private dateFolders(jobId: string, again = false): Promise<void> {
+    if (this.role.kind === 'app') {
+      this.tell({ op: 'date', jobId });
+      return Promise.resolve();
+    }
     const run = (this.dating.get(jobId) ?? Promise.resolve())
       .then(() => this.setFolderDates(jobId, again))
       .catch((err: unknown) => {
@@ -419,7 +578,7 @@ export class TransferEngine {
   async pause(jobId: string): Promise<void> {
     this.pausedJobs.add(jobId);
     await this.setJobState(jobId, 'paused');
-    for (const [, e] of this.active) if (e.jobId === jobId) e.ac.abort();
+    this.stopFiles({ jobId });
     this.publishJobState(jobId, 'paused');
     await this.events.append('JobPaused', { jobId });
   }
@@ -440,7 +599,7 @@ export class TransferEngine {
       .update(jobFiles)
       .set({ state: 'cancelled', claimedBy: null, finishedAt: now, updatedAt: now })
       .where(and(eq(jobFiles.jobId, jobId), inArray(jobFiles.state, ['pending', 'downloading', 'uploading'])));
-    for (const e of this.active.values()) if (e.jobId === jobId) e.ac.abort(); // stop what is on its way
+    this.stopFiles({ jobId }); // what is on its way
     this.publishJobState(jobId, 'cancelled');
     await this.events.append('JobCancelled', { jobId });
   }
@@ -465,7 +624,7 @@ export class TransferEngine {
   /** Selectively pause one file. It stays paused across a global resume until resumed. */
   async pauseFile(fileId: string): Promise<void> {
     await this.db.update(jobFiles).set({ paused: true, updatedAt: new Date() }).where(eq(jobFiles.id, fileId));
-    this.active.get(fileId)?.ac.abort(); // stop it now if mid-transfer; checkpoint is kept
+    this.stopFiles({ fileId }); // now if mid-transfer; checkpoint is kept
     const row = await this.fileRow(fileId);
     if (row) this.bus.publish({ t: 'file.state', jobId: row.jobId, fileId, state: 'pending', attempt: 0 });
   }
@@ -481,7 +640,7 @@ export class TransferEngine {
       .update(jobFiles)
       .set({ state: 'cancelled', claimedBy: null, finishedAt: new Date(), updatedAt: new Date() })
       .where(eq(jobFiles.id, fileId));
-    this.active.get(fileId)?.ac.abort();
+    this.stopFiles({ fileId });
     const row = await this.fileRow(fileId);
     if (row) {
       this.bus.publish({ t: 'file.state', jobId: row.jobId, fileId, state: 'cancelled', attempt: 0 });
@@ -531,6 +690,7 @@ export class TransferEngine {
     } else {
       const rows = await this.db.select().from(jobFiles).where(waiting).orderBy(jobFiles.sourcePath);
       const dest = rows.length > 0 ? await this.connectAccount(job.destAccountId) : null;
+      if (this.role.kind === 'app') this.folders.forget(); // the transfer server may have made folders since
       const takenIn = new Map<string, Set<string>>();
       for (const f of rows) {
         const dirs = f.destDirs ?? [];
@@ -574,6 +734,7 @@ export class TransferEngine {
 
   /** Never rejects: a database that is restarting or asleep must not end the process. The poll tries again. */
   private async pump(): Promise<void> {
+    if (this.role.kind === 'app') return this.tell({ op: 'look' });
     try {
       await this.claimFiles();
       this.pumpFailing = false;
@@ -622,6 +783,7 @@ export class TransferEngine {
       WHERE id = (
         SELECT jf.id FROM job_files jf
         JOIN jobs j ON j.id = jf.job_id AND j.state = 'running'
+          ${this.role.kind === 'server' ? sql`AND j.server = ${this.role.name}` : sql``}
         JOIN provider_accounts pa ON pa.id = j.dest_account_id
         WHERE jf.state = 'pending' AND jf.paused = false
           AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
@@ -1161,7 +1323,7 @@ export class TransferEngine {
     const ended = await this.db
       .update(jobs)
       .set({ state: finalState, finishedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(jobs.id, jobId), ne(jobs.state, 'cancelled')))
+      .where(and(eq(jobs.id, jobId), notInArray(jobs.state, ['cancelled', 'completed', 'failed'])))
       .returning({ id: jobs.id });
     if (ended.length === 0) return;
     this.publishJobState(jobId, finalState);

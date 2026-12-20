@@ -24,7 +24,7 @@ import { FileIndex } from '../src/services/file-index.service.js';
 import { FilesService } from '../src/services/files.service.js';
 import { TransferEngine } from '../src/engine/engine.js';
 import { buildServer } from '../src/api/server.js';
-import { detectServer } from '../src/api/routes/servers.routes.js';
+import { TransferServers } from '../src/services/transfer-servers.service.js';
 
 const PORT = 54331;
 const MIGRATIONS = join(__dirname, '../src/db/migrations');
@@ -220,7 +220,6 @@ describe('super admin and logins', () => {
     for (const url of ['/settings/google', '/settings/limits']) {
       expect((await app.inject({ method: 'PUT', url: `/api/v1${url}`, headers: { cookie: theirs }, payload: {} })).statusCode, url).toBe(403);
     }
-    expect((await app.inject({ method: 'PUT', url: '/api/v1/servers/google', headers: { cookie: theirs }, payload: { url: 'https://x.example' } })).statusCode).toBe(403);
   });
 
   it('keeps Google keys and limits from Settings, encrypted, and never shows the secret', async () => {
@@ -262,25 +261,20 @@ describe('super admin and logins', () => {
     expect(await new SettingsService(env(randomBytes(32).toString('base64')), handle.db).load()).toContain('enter it again');
   });
 
-  it('keeps the addresses of the transfer servers, as bare https origins', async () => {
-    const put = (kind: string, url: string) =>
-      app.inject({ method: 'PUT', url: `/api/v1/servers/${kind}`, headers: { cookie }, payload: { url } });
-    for (const bad of ['http://a.example', 'javascript:alert(1)', 'https://u:p@a.example', 'nope']) {
-      expect((await put('oracle', bad)).statusCode, bad).toBe(400);
-    }
-    expect((await put('azure', 'https://a.example')).statusCode).toBe(400);
-    expect((await put('oracle', 'https://a.example/some/path')).statusCode).toBe(200);
-    await put('google', 'https://b.example');
-    expect((await get('/servers', cookie)).json().servers).toEqual([
-      { kind: 'google', label: 'Google Cloud', url: 'https://b.example' },
-      { kind: 'oracle', label: 'Oracle Cloud', url: 'https://a.example' },
-    ]);
-  });
+  it('remembers the chosen transfer server and tells which ones are connected', async () => {
+    const put = (kind: string) => app.inject({ method: 'PUT', url: '/api/v1/servers/selected', headers: { cookie }, payload: { kind } });
+    expect((await get('/servers', cookie)).json().selected).toBe('google');
+    expect((await put('azure')).statusCode).toBe(400);
+    expect((await put('oracle')).json().selected).toBe('oracle');
+    expect((await get('/servers', cookie)).json().selected).toBe('oracle');
 
-  it('knows which cloud it runs on', () => {
-    expect(detectServer(() => 'Google')).toBe('google');
-    expect(detectServer((f) => (f === 'chassis_asset_tag' ? 'OracleCloud.com' : 'QEMU'))).toBe('oracle');
-    expect(detectServer(() => '')).toBeNull();
+    const servers = new TransferServers(handle.db);
+    const online = async () => (await servers.list()).filter((s) => s.online).map((s) => s.kind);
+    expect(await online()).toEqual([]);
+    await servers.report('oracle', 'abc');
+    expect(await online()).toEqual(['oracle']);
+    await handle.db.execute(sql`UPDATE transfer_servers SET last_seen_at = now() - interval '5 minutes'`);
+    expect(await online()).toEqual([]);
   });
 
   it('locks out a disabled user at once', async () => {
