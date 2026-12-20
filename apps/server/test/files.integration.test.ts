@@ -154,6 +154,9 @@ describe('file list in the database', () => {
     drive.add(photos, 'b.jpg', 20);
     drive.add('top', 'c\0.txt', 3); // PostgreSQL does not take NUL
     const empty = drive.add('top', 'Empty');
+    const laptop = drive.add('', 'My Laptop'); // under Computers, so in no folder
+    drive.nodes.get(laptop)!.parentId = undefined;
+    drive.add(laptop, 'd.txt', 1000);
     await index.start();
 
     expect(await names(b, 'top')).toEqual(['Empty', 'Photos', 'c.txt']);
@@ -166,7 +169,7 @@ describe('file list in the database', () => {
     expect(await index.pathOf(b, y2020)).toBe('Photos/2020');
     expect((await index.searchFolders(b, 'PHOTO')).map((f) => f.id)).toEqual([photos]);
     const status = (await index.status(userId)).find((s) => s.accountId === b)!;
-    expect(status).toMatchObject({ files: 3, bytes: 123, error: null, progress: null });
+    expect(status).toMatchObject({ files: 4, bytes: 1123, error: null, progress: null });
     expect(status.finishedAt).toBeInstanceOf(Date);
   });
 

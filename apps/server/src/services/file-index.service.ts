@@ -328,13 +328,15 @@ export class FileIndex {
         finishedAt: accountIndex.finishedAt,
         error: accountIndex.error,
         cursor: accountIndex.cursor,
-        files: cloudNodes.fileCount,
-        bytes: cloudNodes.sizeBytes,
+        // Everything that lies in no folder: the top folder, and in Drive also "Computers" and shared items.
+        files: sql<number>`sum(CASE WHEN ${cloudNodes.isFolder} THEN ${cloudNodes.fileCount} ELSE 1 END)::int`,
+        bytes: sql<number>`sum(${cloudNodes.sizeBytes})`.mapWith(Number),
       })
       .from(providerAccounts)
       .leftJoin(accountIndex, eq(accountIndex.accountId, providerAccounts.id))
-      .leftJoin(cloudNodes, and(eq(cloudNodes.accountId, accountIndex.accountId), eq(cloudNodes.nodeId, accountIndex.rootId)))
-      .where(and(eq(providerAccounts.userId, userId), eq(providerAccounts.status, 'active')));
+      .leftJoin(cloudNodes, and(eq(cloudNodes.accountId, accountIndex.accountId), isNull(cloudNodes.parentId)))
+      .where(and(eq(providerAccounts.userId, userId), eq(providerAccounts.status, 'active')))
+      .groupBy(providerAccounts.id, accountIndex.accountId);
     return rows.map(({ cursor, ...r }) => ({
       ...r,
       hasChanges: cursor !== null,
