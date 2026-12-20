@@ -8,7 +8,8 @@
 #
 # The first time, give the two secrets of the app on standard input, one per line
 # (DATABASE_URL=... and CREDENTIALS_KEY=...), so they are not in the command line
-# or its history. Later runs keep them and only update the program.
+# or its history. If the app has its Google keys in variables and not in Settings,
+# give those too (GOOGLE_CLIENT_ID=..., GOOGLE_CLIENT_SECRET=...). Later runs keep them and only update the program.
 
 set -euo pipefail
 
@@ -34,8 +35,8 @@ id "$APP_USER" >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sb
 
 if [[ ! -f "$ENV_FILE" ]]; then
   log "Writing $ENV_FILE"
-  SECRETS="$(grep -E '^(DATABASE_URL|CREDENTIALS_KEY)=.+' || true)"
-  [[ "$(wc -l <<<"$SECRETS")" -eq 2 ]] || { echo "DATABASE_URL and CREDENTIALS_KEY are needed on standard input." >&2; exit 1; }
+  SECRETS="$(grep -E '^(DATABASE_URL|CREDENTIALS_KEY|GOOGLE_CLIENT_ID|GOOGLE_CLIENT_SECRET)=.+' || true)"
+  [[ "$(grep -cE '^(DATABASE_URL|CREDENTIALS_KEY)=' <<<"$SECRETS")" -eq 2 ]] || { echo "DATABASE_URL and CREDENTIALS_KEY are needed on standard input." >&2; exit 1; }
   # The database is reached over the internet, so only with encryption.
   if ! grep -q 'sslmode=' <<<"$SECRETS"; then
     SECRETS="$(sed -E '/^DATABASE_URL=.*\?/ s/$/\&sslmode=no-verify/; /^DATABASE_URL=[^?]*$/ s/$/?sslmode=no-verify/' <<<"$SECRETS")"
