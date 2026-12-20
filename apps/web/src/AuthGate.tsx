@@ -1,15 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, SIGNED_OUT_EVENT, type User } from './api.js';
 import { App } from './App.js';
+import { ConnectPage } from './ConnectPage.js';
 import { Landing, SiteFooter } from './Landing.js';
 import { PasswordInput } from './PasswordInput.js';
 
 type Mode = 'setup' | 'login' | 'signup';
 type State = { kind: 'loading' } | { kind: 'error' } | { kind: 'home' } | { kind: Mode } | { kind: 'in'; user: User };
 
+/** An AI app asks for access here, see ConnectPage. */
+const isConnect = () => location.pathname === '/connect';
+
 /** What a visitor who is not signed in sees at this address. */
 function signedOutView(needsSetup: boolean): 'home' | Mode {
-  const page = { '/signin': 'login', '/signup': 'signup' }[location.pathname] as Mode | undefined;
+  const page = { '/signin': 'login', '/signup': 'signup', '/connect': 'login' }[location.pathname] as Mode | undefined;
   if (!page) return 'home';
   return needsSetup ? 'setup' : page; // nobody can sign in or up before the first super admin exists
 }
@@ -42,6 +46,7 @@ export function AuthGate() {
       </div>
     );
   }
+  if (state.kind === 'in' && isConnect()) return <ConnectPage user={state.user} />;
   if (state.kind === 'in') {
     const signOut = () =>
       void api.logout().then(
@@ -55,7 +60,7 @@ export function AuthGate() {
   }
   if (state.kind === 'home') return <Landing />;
   const enter = (user: User) => {
-    history.replaceState({}, '', '/');
+    if (!isConnect()) history.replaceState({}, '', '/');
     setState({ kind: 'in', user });
   };
   return <AuthForm key={state.kind} mode={state.kind} onDone={enter} />;

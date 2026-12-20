@@ -25,6 +25,8 @@ import { registerFileRoutes } from './routes/files.routes.js';
 import type { FileIndex } from '../services/file-index.service.js';
 import type { FilesService } from '../services/files.service.js';
 import { registerServerRoutes } from './routes/servers.routes.js';
+import { registerMcpRoutes, registerMcpSettingsRoutes } from './routes/mcp.routes.js';
+import { McpOAuth } from '../mcp/oauth.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -87,6 +89,7 @@ export async function buildServer(ctx: AppContext) {
   await app.register(swaggerUi, { routePrefix: '/api/docs' });
   await app.register(websocket);
 
+  const oauth = new McpOAuth(ctx.config, ctx.db);
   await app.register(
     async (api) => {
       registerAuth(api, ctx); // first: it guards everything registered after it
@@ -98,9 +101,12 @@ export async function buildServer(ctx: AppContext) {
       registerServerRoutes(api, ctx);
       registerUserRoutes(api, ctx);
       registerSettingsRoutes(api, ctx);
+      registerMcpSettingsRoutes(api, oauth);
     },
     { prefix: '/api/v1' },
   );
+  // Outside /api/v1: AI apps look for these at fixed addresses and bring their own token.
+  await app.register(async (mcp) => registerMcpRoutes(mcp, ctx, oauth));
 
   app.get(
     '/healthz',

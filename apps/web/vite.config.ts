@@ -9,6 +9,9 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': { target: 'http://localhost:8080', changeOrigin: true, ws: true },
+      '/mcp': 'http://localhost:8080',
+      '/oauth': 'http://localhost:8080',
+      '/.well-known': 'http://localhost:8080',
       '/healthz': 'http://localhost:8080',
       '/metrics': 'http://localhost:8080',
     },

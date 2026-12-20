@@ -64,6 +64,13 @@
       "when": 1797753619488,
       "tag": "0008_file_index",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797757308984,
+      "tag": "0009_mcp_connections",
+      "breakpoints": true
     }
   ]
 }

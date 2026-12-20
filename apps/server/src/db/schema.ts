@@ -604,6 +604,26 @@ export const settings = pgTable('settings', {
   updatedBy: uuid('updated_by').references(() => users.id),
 });
 
+/** AI apps (MCP) that a user has let in. Tokens are stored as hashes only. */
+export const mcpConnections = pgTable(
+  'mcp_connections',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    clientHash: text('client_hash').notNull(),
+    clientName: text('client_name').notNull(),
+    accessHash: text('access_hash').notNull().unique(),
+    refreshHash: text('refresh_hash').notNull().unique(),
+    accessExpiresAt: timestamp('access_expires_at', { withTimezone: true }).notNull(),
+    refreshExpiresAt: timestamp('refresh_expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+  },
+  (t) => [index('idx_mcp_user').on(t.userId)],
+);
+
 export const featureFlags = pgTable('feature_flags', {
   key: text('key').primaryKey(), // 'planner_v2', 'parallel_writer', ...
   enabled: boolean('enabled').notNull().default(false),

@@ -34,6 +34,7 @@ Prefer your own Postgres? Set `DATABASE_URL` and `CREDENTIALS_KEY` (see `.env.ex
 - Streaming transfer engine: bounded chunks, per-chunk checkpoints, **resume after restart** from `committed_offset`, exponential-backoff retries, MEGA→Drive md5 verification.
 - Settings page: Google client ID and secret (encrypted, shown as first and last 4 characters), transfer defaults, files at once, daily upload limit, other servers.
 - If a file already exists: skip, skip if the size matches, update older files, replace, keep both, or ask for each file.
+- MCP server at `/mcp` for Claude and other AI apps: browse, check for duplicates, start and follow transfers. Sign-in with OAuth, the address and the connected apps are under **Settings**.
 - Dual-pane browser UI, live progress over WebSocket, pause/resume/cancel/retry, notification bell.
 - REST API + OpenAPI at `/api/docs`, Prometheus `/metrics`, `/healthz`.
 

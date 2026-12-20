@@ -37,6 +37,8 @@ export class AuthService {
   readonly setupCode: string;
   /** Compared against when the email is unknown, so timing does not reveal who has a login. */
   private readonly decoyHash = hashPassword(randomBytes(16).toString('hex'));
+  /** Sessions inside this process, for an AI app's call that goes through our own API. Never stored or sent out. */
+  private readonly lent = new Map<string, AuthUser>();
 
   constructor(
     config: AppConfig,
@@ -151,7 +153,16 @@ export class AuthService {
     return token;
   }
 
+  /** A session for the length of one call. The caller has checked who the user is. */
+  lend(user: AuthUser): { token: string; end: () => void } {
+    const token = randomBytes(32).toString('base64url');
+    this.lent.set(token, user);
+    return { token, end: () => void this.lent.delete(token) };
+  }
+
   async userForSession(token: string): Promise<AuthUser | null> {
+    const lent = this.lent.get(token);
+    if (lent) return lent;
     const [row] = await this.db
       .select(publicUser)
       .from(userSessions)

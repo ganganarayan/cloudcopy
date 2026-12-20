@@ -113,6 +113,12 @@ export interface Settings {
   google: { clientId: string; secretMask: string | null; redirectUri: string } | null;
   limits: { maxFiles: number; dailyCapGb: number; maxFilesAllowed: number } | null;
 }
+/** AI apps that may use Cloud Copy for this user. */
+export interface McpStatus {
+  /** What the user enters in the AI app. */
+  url: string;
+  connections: { id: string; name: string; createdAt: string; lastUsedAt: string | null }[];
+}
 export type GoogleCheck = 'ok' | 'rejected' | 'redirect' | 'unknown';
 
 /** The list of files of an account, kept in the app's database. */
@@ -216,6 +222,15 @@ export const api = {
     putJson('/settings/transfer-defaults', options)
       .then((r) => json<{ transferDefaults: TransferOptions }>(r))
       .then((d) => d.transferDefaults),
+  mcpStatus: () => fetch(`${base}/mcp/connections`).then((r) => json<McpStatus>(r)),
+  mcpDisconnect: (id: string) => fetch(`${base}/mcp/connections/${id}`, { method: 'DELETE' }).then((r) => json(r)),
+  /** Which app asks for access. `asking` is what it put in the address of the page. */
+  mcpAsking: (asking: Record<string, string>) => postJson('/mcp/asking', asking).then((r) => json<{ name: string; host: string }>(r)),
+  /** Returns the address to go back to. */
+  mcpDecide: (asking: Record<string, string>, allow: boolean) =>
+    postJson('/mcp/decide', { ...asking, allow })
+      .then((r) => json<{ redirectTo: string }>(r))
+      .then((d) => d.redirectTo),
   resolveConflicts: (jobId: string, action: ConflictAction, fileId?: string) =>
     postJson(`/jobs/${jobId}/conflicts`, { action, fileId }).then((r) => json<{ resolved: number }>(r)),
   authState: () => fetch(`${base}/auth/state`).then((r) => json<{ user: User | null; needsSetup: boolean }>(r)),

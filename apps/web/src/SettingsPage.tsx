@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, type GoogleCheck, type ServerList, type Settings, type TransferOptions } from './api.js';
+import { api, formatIST, type GoogleCheck, type McpStatus, type ServerList, type Settings, type TransferOptions } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -31,6 +31,7 @@ export function SettingsPage({ onToast, onDefaults }: SectionProps & { onDefault
       <h2 className="text-xl font-semibold">Settings</h2>
       {settings.google && <GoogleSection saved={settings.google} onToast={onToast} />}
       <DefaultsSection saved={settings.transferDefaults} onToast={onToast} onDefaults={onDefaults} />
+      <McpSection onToast={onToast} />
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
       {settings.limits && <ServersSection onToast={onToast} />}
     </div>
@@ -146,6 +147,65 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
           </p>
         )}
       </form>
+    </Section>
+  );
+}
+
+function McpSection({ onToast }: SectionProps) {
+  const [mcp, setMcp] = useState<McpStatus | null>(null);
+  useEffect(() => {
+    api.mcpStatus().then(setMcp, (e: Error) => onToast(e.message));
+  }, [onToast]);
+  if (!mcp) return null;
+
+  const copy = () => navigator.clipboard.writeText(mcp.url).then(() => onToast('Address copied'), () => {});
+  const disconnect = async (id: string) => {
+    try {
+      await api.mcpDisconnect(id);
+      setMcp(await api.mcpStatus());
+      onToast('Disconnected');
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  };
+  return (
+    <Section title="AI apps (MCP)" text="Let Claude or another AI app browse your accounts and start and follow transfers for you. It cannot delete your originals.">
+      <div className="text-sm space-y-1">
+        <div className="text-slate-300">Server address</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono break-all text-slate-200">{mcp.url}</span>
+          <button type="button" className="px-2 py-1 rounded bg-slate-700 hover:bg-slate-600" onClick={() => void copy()}>
+            Copy
+          </button>
+        </div>
+        <p className="text-slate-400">
+          In Claude: Settings, Connectors, Add custom connector. Paste this address, then sign in here and press Allow. No key is needed.
+        </p>
+      </div>
+      <div className="text-sm space-y-2">
+        <div className="text-slate-300">Connected apps</div>
+        {mcp.connections.length === 0 && <p className="text-slate-400">None yet.</p>}
+        <ul className="space-y-1">
+          {mcp.connections.map((c) => (
+            <li key={c.id} className="flex items-center justify-between gap-3 bg-slate-800/50 rounded px-3 py-2">
+              <span className="min-w-0">
+                <span className="block truncate">{c.name}</span>
+                <span className="block text-slate-400">
+                  Connected {formatIST(c.createdAt)}. {c.lastUsedAt ? `Last used ${formatIST(c.lastUsedAt)}` : 'Not used yet'}
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label={`Disconnect ${c.name}`}
+                className="shrink-0 px-2 py-1 rounded bg-slate-700 hover:bg-slate-600"
+                onClick={() => void disconnect(c.id)}
+              >
+                Disconnect
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
     </Section>
   );
 }
