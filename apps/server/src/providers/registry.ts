@@ -29,6 +29,8 @@ export function googleOAuthConfig(config: AppConfig): GoogleOAuthConfig {
   };
 }
 
+const MAX_AGE_MS = 30 * 60 * 1000;
+
 /**
  * Instantiates connected providers from stored accounts. Caches instances by
  * account id — MEGA re-hydration in particular is expensive and worth reusing.
@@ -48,13 +50,28 @@ export class ProviderRegistry implements IProviderRegistry {
 
   connect(account: AccountRow): Promise<CloudProvider> {
     const cached = this.cache.get(account.id);
-    if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.provider;
+    if (cached) {
+      if (Date.now() - cached.at > MAX_AGE_MS) this.renew(account, cached);
+      return cached.provider;
+    }
     const entry = { provider: this.open(account), at: Date.now() };
     this.cache.set(account.id, entry);
     entry.provider.catch(() => {
       if (this.cache.get(account.id) === entry) this.cache.delete(account.id);
     });
     return entry.provider;
+  }
+
+  /** A large MEGA account takes half a minute to list: go on with the old connection until the new one is there. */
+  private renew(account: AccountRow, old: { provider: Promise<CloudProvider>; at: number }): void {
+    old.at = Date.now(); // one at a time, and not again at once when it fails
+    const provider = this.open(account);
+    provider.then(
+      () => {
+        if (this.cache.get(account.id) === old) this.cache.set(account.id, { provider, at: Date.now() });
+      },
+      () => {},
+    );
   }
 
   private async open(account: AccountRow): Promise<CloudProvider> {

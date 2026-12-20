@@ -207,7 +207,9 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
         {text}
       </p>
     );
-    if (!l || l === 'loading') return note('Loading…');
+    if (!l || l === 'loading') {
+      return note(key === ROOT && account.providerId === 'mega' ? 'Loading… The first time, MEGA can take up to a minute for a large account.' : 'Loading…');
+    }
     if ('error' in l) return note(l.error, 'text-red-400');
     if (l.folders.length + l.files.length === 0) return note('Empty folder');
     return <ul className="text-sm">{[...l.folders, ...l.files].map((e) => row(e, parents, depth))}</ul>;
