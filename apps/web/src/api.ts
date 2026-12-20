@@ -37,6 +37,9 @@ export interface Job {
   skippedFiles: number;
   /** Files that already exist and wait for the user's choice. */
   conflicts: number;
+  /** Average bytes per second of each direction while it was busy. Null for older transfers. */
+  downloadBps: number | null;
+  uploadBps: number | null;
   /** Right now: bytes per second and files on their way. */
   speedBps: number;
   activeFiles: number;

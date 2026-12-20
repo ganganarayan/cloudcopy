@@ -137,17 +137,22 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
   }
 }
 
+const perSecond = (bytes: number, ms: number) => (bytes > 0 && ms > 0 ? Math.round((bytes * 1000) / ms) : null);
+
 function jobSummary(j: typeof jobs.$inferSelect) {
   return {
     id: j.id,
     name: j.name,
     sourceAccountId: j.sourceAccountId,
     destAccountId: j.destAccountId,
+    destFolderPath: j.destFolderPath,
     state: j.state,
     mode: j.mode,
     totalFiles: j.totalFiles,
     totalBytes: j.totalBytes,
     transferredBytes: j.transferredBytes,
+    downloadBps: perSecond(j.downloadedBytes, j.downloadMs),
+    uploadBps: perSecond(j.uploadedBytes, j.uploadMs),
     completedFiles: j.completedFiles,
     failedFiles: j.failedFiles,
     skippedFiles: j.skippedFiles,

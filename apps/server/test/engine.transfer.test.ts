@@ -261,6 +261,8 @@ describe('transfer engine (fake providers)', () => {
       const job = await ended(await start(engine, 'count', ['count-small', 'count-big']));
       expect(lost).toBe(true);
       expect(job).toMatchObject({ state: 'completed', totalBytes: 1_001_000, transferredBytes: 1_001_000, completedFiles: 2 });
+      expect(job.uploadedBytes).toBeGreaterThanOrEqual(1_001_000);
+      expect(job.downloadedBytes).toBeGreaterThanOrEqual(1_001_000);
     } finally {
       await engine.stop();
     }

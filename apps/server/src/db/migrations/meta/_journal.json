@@ -50,6 +50,13 @@
       "when": 1797691248071,
       "tag": "0006_file_conflict",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797751318937,
+      "tag": "0007_average_speeds",
+      "breakpoints": true
     }
   ]
 }

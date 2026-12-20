@@ -118,8 +118,11 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
   const [speed, speedDetail] = formatSpeed(j.speedBps);
   const left = j.totalBytes - j.transferredBytes;
   const [text, color] = stateText(j, someoneRuns);
+  const average = (bps: number | null) => (bps ? formatSpeed(bps)[0] : '-');
   const facts: [string, string, string?][] = [
     ['Speed', speed, speedDetail],
+    ['Average download', average(j.downloadBps)],
+    ['Average upload', average(j.uploadBps)],
     ['Transferred', `${formatBytes(j.transferredBytes)} of ${formatBytes(j.totalBytes)}`, allUnits(j.transferredBytes)],
     ['Time left', j.speedBps > 0 ? formatDuration(left / j.speedBps) : '-', `${formatDuration(took(j))} so far`],
     ['Started', j.startedAt ? formatIST(j.startedAt) : 'Not yet'],
@@ -148,7 +151,7 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
       >
         <div className="h-full bg-sky-500 transition-[width]" style={{ width: `${pct}%` }} />
       </div>
-      <dl className="grid grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-3 mt-3 text-sm">
+      <dl className="grid grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-3 mt-3 text-sm">
         {facts.map(([label, value, detail]) => (
           <div key={label}>
             <dt className="text-slate-400">{label}</dt>
@@ -234,7 +237,7 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
             <table className="w-full text-sm whitespace-nowrap">
               <thead className="bg-slate-900 text-left text-slate-400">
                 <tr>
-                  {['Started', 'Transfer', 'Files', 'Size', 'Duration', 'Average speed', 'Result'].map((h) => (
+                  {['Started', 'Transfer', 'Files', 'Size', 'Duration', 'Average download', 'Average upload', 'Result'].map((h) => (
                     <th key={h} className="px-3 py-2 font-medium">
                       {h}
                     </th>
@@ -264,8 +267,14 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
                         <td className="px-3 py-2" title={allUnits(j.transferredBytes)}>
                           {formatBytes(j.transferredBytes)}
                         </td>
-                        <td className="px-3 py-2">{j.startedAt ? formatDuration(sec) : '-'}</td>
-                        <td className="px-3 py-2">{j.transferredBytes > 0 && sec > 0 ? formatSpeed(j.transferredBytes / Math.max(1, sec))[0] : '-'}</td>
+                        <td className="px-3 py-2">
+                          {j.startedAt ? formatDuration(sec) : '-'}
+                          {j.transferredBytes > 0 && sec > 0 && (
+                            <span className="block text-xs text-slate-400">{formatSpeed(j.transferredBytes / Math.max(1, sec))[0]} overall</span>
+                          )}
+                        </td>
+                        <Speed bps={j.downloadBps} />
+                        <Speed bps={j.uploadBps} />
                         <td className={`px-3 py-2 ${color}`}>
                           {text}
                           {!isActive(j) && j.failedFiles > 0 && (
@@ -277,7 +286,7 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
                       </tr>
                       {open === j.id && (
                         <tr>
-                          <td colSpan={7} className="px-3 pb-3 whitespace-normal">
+                          <td colSpan={8} className="px-3 pb-3 whitespace-normal">
                             <FileList job={j} live={isActive(j)} {...shared} />
                           </td>
                         </tr>
@@ -292,6 +301,17 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
         </>
       )}
     </div>
+  );
+}
+
+function Speed({ bps }: { bps: number | null }) {
+  if (!bps) return <td className="px-3 py-2">-</td>;
+  const [main, other] = formatSpeed(bps);
+  return (
+    <td className="px-3 py-2">
+      {main}
+      <span className="block text-xs text-slate-400">{other}</span>
+    </td>
   );
 }
 

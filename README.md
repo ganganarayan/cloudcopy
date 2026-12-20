@@ -13,7 +13,7 @@ npm run dev:web      # in a second terminal → Vite UI on http://localhost:5173
 `npm run dev` needs no configuration: it spins up a persistent embedded PostgreSQL under `.dev/` and generates a local credentials key. Open **http://localhost:5173**.
 
 - **MEGA**: enter email + password in the Accounts panel → browse and select files/folders on the left.
-- **Google Drive**: needs a Google OAuth client (below). Once configured, click **Connect**. Tick files or folders and press **Transfer** (the arrows choose the direction), or drag them to the other side. **Current Transfers** shows live speed and totals, **Log** keeps date, files, size and duration of every transfer.
+- **Google Drive**: needs a Google OAuth client (below). Once configured, click **Connect**. Tick files or folders and press **Transfer** (the arrows choose the direction), or drag them to the other side. They go into the folder ticked on the receiving side, or else the one open there. **Current Transfers** shows live speed and totals, **Log** keeps date, files, size and duration of every transfer.
 
 Prefer your own Postgres? Set `DATABASE_URL` and `CREDENTIALS_KEY` (see `.env.example`) and use `npm run dev:external`.
 

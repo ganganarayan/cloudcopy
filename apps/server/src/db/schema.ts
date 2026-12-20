@@ -298,6 +298,11 @@ export const jobs = pgTable(
     totalFiles: integer('total_files').notNull().default(0),
     totalBytes: bigint('total_bytes', { mode: 'number' }).notNull().default(0),
     transferredBytes: bigint('transferred_bytes', { mode: 'number' }).notNull().default(0),
+    /** Each direction's bytes and the time it was busy, for the average speeds. */
+    downloadedBytes: bigint('downloaded_bytes', { mode: 'number' }).notNull().default(0),
+    downloadMs: bigint('download_ms', { mode: 'number' }).notNull().default(0),
+    uploadedBytes: bigint('uploaded_bytes', { mode: 'number' }).notNull().default(0),
+    uploadMs: bigint('upload_ms', { mode: 'number' }).notNull().default(0),
     completedFiles: integer('completed_files').notNull().default(0),
     failedFiles: integer('failed_files').notNull().default(0),
     skippedFiles: integer('skipped_files').notNull().default(0),

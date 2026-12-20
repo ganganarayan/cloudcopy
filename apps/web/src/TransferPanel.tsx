@@ -20,6 +20,8 @@ interface Props {
 export function TransferPanel({ accounts, options, onOptions, onStarted, onError }: Props) {
   const [accountId, setAccountId] = useState<Record<Side, string>>({ left: '', right: '' });
   const [selected, setSelected] = useState<Record<Side, Map<string, Selected>>>({ left: new Map(), right: new Map() });
+  /** The folder ticked on a side while that side receives. Kept apart, so turning the arrow never mixes the two. */
+  const [into, setInto] = useState<Record<Side, Map<string, Selected>>>({ left: new Map(), right: new Map() });
   const [folder, setFolder] = useState<Record<Side, Target | null>>({ left: null, right: null });
   const [from, setFrom] = useState<Side>('left');
   const [drag, setDrag] = useState<{ side: Side; items: Selected[] } | null>(null);
@@ -38,10 +40,8 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accounts]);
 
-  const select = (s: Side, items: Map<string, Selected>) => {
-    setSelected((all) => ({ ...all, [s]: items }));
-    if (items.size > 0) setFrom(s);
-  };
+  // Only the arrows change the direction: a tick on the receiving side means "copy into this".
+  const select = (s: Side, items: Map<string, Selected>) => (s === from ? setSelected : setInto)((all) => ({ ...all, [s]: items }));
 
   // MEGA gives no checksum to prove a copy is right, so originals in Drive are never deleted.
   const canMove = (s: Side) => s === 'left';
@@ -86,6 +86,10 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
   const unknown = chosen.some((i) => i.size === undefined);
   const size = unknown ? `${known > 0 ? `${formatBytes(known)} plus ` : ''}folders whose size Google does not tell` : formatBytes(known);
   const to = other(from);
+
+  // Where it goes: the folder ticked on the receiving side, otherwise the one that is open there.
+  const ticked = [...into[to].values()][0];
+  const target: Target | null = ticked ? { id: ticked.nodeId, path: `${account(to)?.label ?? ''}/${ticked.path}` } : folder[to];
   const name = (s: Side) => PROVIDER_NAMES[PROVIDER[s]];
 
   const pane = (s: Side) => {
@@ -98,7 +102,8 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
           value={accountId[s]}
           onChange={(e) => {
             setAccountId((now) => ({ ...now, [s]: e.target.value }));
-            select(s, new Map());
+            setSelected((all) => ({ ...all, [s]: new Map() }));
+            setInto((all) => ({ ...all, [s]: new Map() }));
           }}
         >
           <option value="">Select a {name(s)} account…</option>
@@ -113,10 +118,11 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
             <FolderPane
               key={a.id}
               account={a}
-              selected={selected[s]}
+              selected={s === from ? selected[s] : into[s]}
               onSelect={(items) => select(s, items)}
               onFolder={(t) => setFolder((f) => ({ ...f, [s]: t }))}
               onDragItems={(items) => setDrag(items && { side: s, items })}
+              receives={s === to}
               canDrop={drag !== null && drag.side !== s}
               onDropInto={(target) => {
                 if (drag) void start(drag.side, drag.items, target);
@@ -158,8 +164,8 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
             className={`px-5 py-2.5 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed font-medium ${
               moving ? 'bg-orange-600 hover:bg-orange-500' : 'bg-sky-600 hover:bg-sky-500'
             }`}
-            disabled={chosen.length === 0 || !account(to) || !folder[to] || busy}
-            onClick={() => void start(from, chosen, folder[to])}
+            disabled={chosen.length === 0 || !account(to) || !target || busy}
+            onClick={() => void start(from, chosen, target)}
           >
             {busy ? 'Starting…' : moving ? 'Move' : 'Transfer'}
           </button>
@@ -169,13 +175,22 @@ export function TransferPanel({ accounts, options, onOptions, onStarted, onError
 
       <p className="mt-3 text-sm text-slate-300" aria-live="polite">
         {chosen.length === 0 ? (
-          <>Tick files or folders and press Transfer, or drag them to the other side.</>
+          ticked ? (
+            <>
+              Copies into <span className="font-medium">{target?.path}</span>. Now tick what to copy in {name(from)}. To copy from {name(to)}{' '}
+              instead, press {to === 'left' ? '→' : '←'}.
+            </>
+          ) : (
+            <>
+              In {name(from)}, tick what to copy. In {name(to)}, tick the folder to copy into. Then press Transfer. Or drag files to the other side.
+            </>
+          )
         ) : (
           <>
             <span className="font-medium">
               {chosen.length === 1 ? '1 item' : `${chosen.length} items`}, {size}
             </span>{' '}
-            from {name(from)} into <span className="font-medium">{folder[to]?.path ?? `${name(to)} (choose an account)`}</span>
+            from {name(from)} into <span className="font-medium">{target?.path ?? `${name(to)} (choose an account)`}</span>
           </>
         )}
       </p>

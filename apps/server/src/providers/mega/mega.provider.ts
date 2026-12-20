@@ -47,6 +47,13 @@ interface MegaSession {
 const CRC_BYTES = 16;
 
 /**
+ * MEGA can be far away, where every request costs a round trip of 0.1 s or more, so ask
+ * for larger pieces and more of them at once than megajs does (4 of at most 1 MiB).
+ * At most 12 MiB per file is on its way.
+ */
+const DOWNLOAD = { maxConnections: 6, initialChunkSize: 512 * 1024, chunkSizeIncrement: 512 * 1024, maxChunkSize: 2 * 1024 * 1024 };
+
+/**
  * Original modified time (epoch seconds) from a MEGA fingerprint (node attribute `c`).
  * Layout, as in the MEGA SDK: base64url( crc[16] | n | n bytes of mtime, little-endian ).
  * Returns undefined when the fingerprint is missing, damaged or holds no usable date.
@@ -255,7 +262,7 @@ export class MegaProvider implements CloudProvider {
     if (!node) throw new ProviderError('not_found', `MEGA node ${id} not found`);
     if (range && range.end <= range.start) return Readable.from([]);
     // megajs `end` is the inclusive last byte; our ByteRange.end is exclusive.
-    const opts = range ? { start: range.start, end: range.end - 1 } : {};
+    const opts = { ...DOWNLOAD, ...(range ? { start: range.start, end: range.end - 1 } : {}) };
     return guardStream(() => node.download(opts));
   }
 
@@ -272,6 +279,7 @@ export class MegaProvider implements CloudProvider {
       name: meta.name,
       size: meta.size,
       attributes,
+      maxConnections: 8,
       // Half a minute of retries per piece; after that the engine decides.
       handleRetries: (tries: number, error: Error | null, cb: (e: Error | null) => void) =>
         tries > 5 ? cb(error) : void setTimeout(() => cb(null), 1000 * 2 ** (tries - 1)),

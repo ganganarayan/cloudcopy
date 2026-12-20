@@ -18,6 +18,7 @@ import { parseTransferOptions, type TransferOptions } from './options.js';
 import { basename, filterReason, uniqueName } from './filter.js';
 import { planFolder, type PlannedFile } from './conflicts.js';
 import { DestFolders } from './folders.js';
+import { LegClock, readAhead, timed } from './pace.js';
 
 const MAX_FILE_ATTEMPTS = 5;
 /** A destination that keeps losing its upload must not have the file sent to it forever. */
@@ -25,6 +26,8 @@ const MAX_RESTARTS = 10;
 /** Speed is measured over this much time. */
 const SPEED_WINDOW_MS = 30_000;
 const POLL_INTERVAL_MS = 2000;
+/** How often the average speeds are saved. */
+const PACE_SAVE_MS = 5000;
 const INSERT_BATCH = 1000;
 /** Outages do not use up a file's attempts, up to this many waits (about 8 hours at the longest hold). */
 const MAX_OUTAGE_WAITS = 100;
@@ -49,15 +52,19 @@ export interface CreateJobInput {
 async function* chunkStream(stream: Readable, chunkSize: number): AsyncGenerator<Buffer> {
   let parts: Buffer[] = [];
   let len = 0;
-  for await (const piece of stream as AsyncIterable<Buffer>) {
-    parts.push(piece);
-    len += piece.length;
-    while (len >= chunkSize) {
-      const whole = Buffer.concat(parts, len);
-      yield whole.subarray(0, chunkSize);
-      const rest = whole.subarray(chunkSize);
-      parts = rest.length ? [rest] : [];
-      len = rest.length;
+  for await (let piece of stream as AsyncIterable<Buffer>) {
+    while (len + piece.length >= chunkSize) {
+      const cut = chunkSize - len;
+      parts.push(piece.subarray(0, cut));
+      const chunk = Buffer.concat(parts, chunkSize);
+      parts = []; // freed before the caller gets to work
+      len = 0;
+      yield chunk;
+      piece = piece.subarray(cut);
+    }
+    if (piece.length > 0) {
+      parts.push(piece);
+      len += piece.length;
     }
   }
   if (len > 0) yield Buffer.concat(parts, len);
@@ -90,6 +97,8 @@ export class TransferEngine {
   private readonly outageWaits = new Map<string, number>();
   /** jobId -> bytes sent lately, for the live speed. */
   private readonly meters = new Map<string, { since: number; sent: { at: number; bytes: number }[] }>();
+  /** jobId -> time spent downloading and uploading, not yet saved. */
+  private readonly pace = new Map<string, { down: LegClock; up: LegClock; savedAt: number }>();
 
   constructor(
     private readonly config: AppConfig,
@@ -201,6 +210,31 @@ export class TransferEngine {
     const bytes = meter.sent.reduce((a, s) => a + s.bytes, 0);
     const span = Math.max(1000, Math.min(SPEED_WINDOW_MS, now - meter.since));
     return { speedBps: Math.round((bytes * 1000) / span), activeFiles };
+  }
+
+  private paceOf(jobId: string) {
+    let p = this.pace.get(jobId);
+    if (!p) this.pace.set(jobId, (p = { down: new LegClock(), up: new LegClock(), savedAt: Date.now() }));
+    return p;
+  }
+
+  /** Add what was measured since the last time to the job. Only statistics: a failure must not stop a file. */
+  private async savePace(jobId: string): Promise<void> {
+    const p = this.pace.get(jobId);
+    if (!p) return;
+    p.savedAt = Date.now();
+    const [down, up] = [p.down.take(), p.up.take()];
+    if (down.ms + up.ms + down.bytes + up.bytes === 0) return;
+    await this.db
+      .update(jobs)
+      .set({
+        downloadedBytes: sql`${jobs.downloadedBytes} + ${down.bytes}::bigint`,
+        downloadMs: sql`${jobs.downloadMs} + ${down.ms}::bigint`,
+        uploadedBytes: sql`${jobs.uploadedBytes} + ${up.bytes}::bigint`,
+        uploadMs: sql`${jobs.uploadMs} + ${up.ms}::bigint`,
+      })
+      .where(eq(jobs.id, jobId))
+      .catch((err: Error) => this.log.warn('engine', 'average speed not saved', { err: err.message }, { jobId }));
   }
 
   private async prepareJob(jobId: string): Promise<void> {
@@ -564,7 +598,10 @@ export class TransferEngine {
         .catch((err) => this.log.error('engine', 'transferFile crashed', { err: (err as Error).message }, { jobFileId: file.id }))
         .finally(() => {
           this.active.delete(file.id);
-          if (![...this.active.values()].some((e) => e.jobId === file.jobId)) this.meters.delete(file.jobId);
+          if (![...this.active.values()].some((e) => e.jobId === file.jobId)) {
+            this.meters.delete(file.jobId);
+            this.pace.delete(file.jobId);
+          }
           void this.pump();
         });
     }
@@ -616,6 +653,7 @@ export class TransferEngine {
     }
     const opts = parseTransferOptions(job.options);
     let progressed = false;
+    let stream: Readable | undefined;
     await this.events.append('FileStarted', { fileId: file.id, path: file.sourcePath }, job.userId);
     try {
       const [source, dest] = await Promise.all([
@@ -649,14 +687,21 @@ export class TransferEngine {
       let lastEmit = 0;
       const startedAt = Date.now();
 
-      const stream = await source.downloadStream(file.sourceNodeId, { start: offset, end: file.sizeBytes });
+      stream = await source.downloadStream(file.sourceNodeId, { start: offset, end: file.sizeBytes });
+      const pace = this.paceOf(file.jobId);
+      // The next chunk is downloaded while this one is uploaded.
+      const chunks = readAhead(timed(chunkStream(stream, file.chunkSize), pace.down));
 
-      for await (const chunk of chunkStream(stream, file.chunkSize)) {
+      for await (const chunk of chunks) {
         if (signal.aborted || this.pausedJobs.has(file.jobId)) {
           throw new ProviderError('network', 'aborted/paused mid-file');
         }
         md5?.update(chunk);
-        const result = await this.sendChunk(dest, session, chunk, offset, file, signal);
+        const result = await pace.up.run(
+          () => this.sendChunk(dest, session, chunk, offset, file, signal),
+          () => chunk.length,
+        );
+        if (Date.now() - pace.savedAt > PACE_SAVE_MS) await this.savePace(file.jobId);
         offset += chunk.length;
         progressed = true;
         this.lastChunkAt = Date.now();
@@ -723,6 +768,7 @@ export class TransferEngine {
         await this.discardDamaged(file, dest, destFileId, signal);
         return;
       }
+      await this.savePace(file.jobId); // before the job can be reported as finished
       const verified = true; // checksum matched, or resumed: then only the size is checked (by Drive)
       if (destFile) await this.keepModified(file, dest, destFile, original?.modified, signal);
       await this.trashReplaced(file, dest, destFileId, signal);
@@ -739,6 +785,9 @@ export class TransferEngine {
         return;
       }
       await this.handleFileError(file, job.userId, err, progressed);
+    } finally {
+      stream?.destroy(); // also ends a chunk that was being read ahead
+      await this.savePace(file.jobId);
     }
   }
 

@@ -35,13 +35,15 @@ interface Props {
   /** The open folder is where files from the other side arrive. */
   onFolder: (target: Target) => void;
   onDragItems: (items: Selected[] | null) => void;
+  /** This side receives the files: one folder can be ticked, and they go into it. */
+  receives: boolean;
   /** Something from the other side is being dragged. */
   canDrop: boolean;
   onDropInto: (target: Target) => void;
 }
 
 /** One side of the transfer: a folder tree to look around, select, drag from and drop on. */
-export function FolderPane({ account, selected, onSelect, onFolder, onDragItems, canDrop, onDropInto }: Props) {
+export function FolderPane({ account, selected, onSelect, onFolder, onDragItems, receives, canDrop, onDropInto }: Props) {
   const [crumbs, setCrumbs] = useState<Crumb[]>([{ id: undefined, name: account.label }]);
   const [history, setHistory] = useState<Crumb[][]>([]);
   const [listings, setListings] = useState<Record<string, Listing>>({});
@@ -134,8 +136,10 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
 
   const row = (e: Entry, parents: Crumb[], depth: number) => {
     const item = toItem(e, parents);
-    const covered = item.ancestors.some((id) => selected.has(id));
+    const covered = !receives && item.ancestors.some((id) => selected.has(id));
     const isSelected = selected.has(e.id);
+    const isTarget = receives && isSelected;
+    const greyed = receives && (!e.isFolder || (selected.size > 0 && !isSelected));
     const here = [...parents, { id: e.id, name: e.name }];
     const isOpen = e.isFolder && expanded.has(e.id);
     return (
@@ -145,12 +149,12 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
           onDragStart={(ev) => {
             ev.dataTransfer.effectAllowed = 'copy';
             ev.dataTransfer.setData('text/plain', e.name); // Firefox needs some data
-            onDragItems(isSelected || covered ? [...selected.values()] : [item]);
+            onDragItems(!receives && (isSelected || covered) ? [...selected.values()] : [item]);
           }}
           onDragEnd={() => onDragItems(null)}
           {...(e.isFolder ? dropOn({ id: e.id, path: pathOf(here) }) : {})}
           className={`flex items-center gap-2 pr-3 py-1 hover:bg-slate-800/60 ${
-            canDrop && over === e.id ? 'bg-emerald-900/50 ring-1 ring-inset ring-emerald-500' : isSelected || covered ? 'bg-sky-950/50' : ''
+            canDrop && over === e.id ? 'bg-emerald-900/50 ring-1 ring-inset ring-emerald-500' : isTarget ? 'bg-emerald-950/60' : isSelected || covered ? 'bg-sky-950/50' : ''
           }`}
           style={{ paddingLeft: 8 + depth * 20 }}
         >
@@ -168,16 +172,17 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
           )}
           <input
             type="checkbox"
-            className="shrink-0"
-            aria-label={`Select ${e.name}`}
+            className="shrink-0 disabled:opacity-30 disabled:cursor-not-allowed"
+            title={greyed ? (e.isFolder ? 'Only one folder can receive the files. Untick the other one first.' : 'Files cannot receive other files') : undefined}
+            aria-label={receives && e.isFolder ? `Copy into ${e.name}` : `Select ${e.name}`}
             checked={isSelected || covered}
-            disabled={covered || !!e.unavailable}
+            disabled={covered || greyed || !!e.unavailable}
             onChange={() => toggleSelect(item)}
           />
           {e.isFolder ? (
             <button className="flex-1 min-w-0 text-left flex items-center gap-2" title={`Open ${e.name}`} onClick={() => go(here)}>
               <span>📁</span>
-              <span className="truncate">{e.name}</span>
+              <span className={`truncate ${greyed ? 'text-slate-500' : ''}`}>{e.name}</span>
             </button>
           ) : (
             <span className={`flex-1 min-w-0 flex items-center gap-2 ${e.unavailable ? 'text-slate-500' : ''}`} title={e.unavailable ?? e.name}>
@@ -185,6 +190,7 @@ export function FolderPane({ account, selected, onSelect, onFolder, onDragItems,
               <span className="truncate">{e.name}</span>
             </span>
           )}
+          {isTarget && <span className="text-emerald-400 text-xs shrink-0">copy into this</span>}
           <span className="text-slate-400 text-xs tabular-nums shrink-0">
             {e.unavailable ? 'Google only' : e.size !== undefined ? formatBytes(e.size) : ''}
           </span>

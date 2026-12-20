@@ -107,7 +107,8 @@ export class SettingsService {
 
   limits(): EngineLimits & { maxFilesAllowed: number } {
     const { maxFiles, destDailyCapBytes, memoryBudgetMb, chunkSize } = this.config.engine;
-    const fits = Math.floor((memoryBudgetMb * 1024 * 1024) / chunkSize);
+    // Per file: one chunk being sent, one waiting, one being put together, and the download's own buffers.
+    const fits = Math.floor((memoryBudgetMb * 1024 * 1024) / (4 * chunkSize));
     return { maxFiles, dailyCapGb: destDailyCapBytes / 1e9, maxFilesAllowed: Math.max(1, Math.min(MAX_FILES, fits)) };
   }
 
