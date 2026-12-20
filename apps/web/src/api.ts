@@ -244,6 +244,9 @@ export const api = {
     postJson('/auth/setup', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
   signUp: (input: { displayName: string; email: string; password: string }) =>
     postJson('/auth/signup', input).then((r) => json<{ ok: boolean }>(r)),
+  forgotPassword: (email: string) => postJson('/auth/forgot', { email }).then((r) => json<{ ok: boolean }>(r)),
+  resetPassword: (input: { email: string; code: string; password: string }) =>
+    postJson('/auth/reset', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
   changePassword: (password: string) => putJson('/auth/password', { password }).then((r) => json(r)),
   pendingUsers: () => fetch(`${base}/users/pending`).then((r) => json<{ users: PendingUser[] }>(r)).then((d) => d.users),
   decideUser: (id: string, action: 'approve' | 'decline') =>

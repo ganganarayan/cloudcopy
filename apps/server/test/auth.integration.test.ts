@@ -165,6 +165,36 @@ describe('super admin and logins', () => {
     await set(admin.password, cookie);
   });
 
+  it('resets a forgotten password with a one-time code', async () => {
+    const at = '10.0.0.6';
+    const console_ = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect((await post('/auth/forgot', { email: 'nobody@example.com' }, at)).json()).toEqual({ ok: true });
+      expect(console_).not.toHaveBeenCalled();
+      expect((await post('/auth/reset', { email: admin.email, code: '', password: admin.password }, at)).statusCode).toBe(400);
+      const asked = await post('/auth/forgot', { email: admin.email }, at);
+      expect(asked.json()).toEqual({ ok: true });
+      const code = /code ([0-9a-f]{20})/.exec(String(console_.mock.calls[0]![0]))![1]!;
+      
+      const next = randomBytes(12).toString('hex');
+      const reset = (c: string, password = next) => post('/auth/reset', { email: admin.email, code: c, password }, at);
+      expect((await reset('0'.repeat(20))).statusCode).toBe(403);
+      expect((await reset(code, 'short')).statusCode).toBe(400);
+      const both = await Promise.all([reset(code), reset(code)]);
+      expect(both.map((r) => r.statusCode).sort()).toEqual([200, 403]);
+      expect((await get('/jobs', cookie)).statusCode).toBe(401); // every older browser is signed out
+      cookie = String(both.find((r) => r.statusCode === 200)!.headers['set-cookie']).split(';')[0]!;
+      expect((await post('/auth/login', { email: admin.email, password: next }, at)).statusCode).toBe(200);
+
+      const late = (await auth.requestReset(admin.email))!;
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61 * 60_000);
+      expect(await auth.resetPassword({ email: admin.email, code: late, password: next })).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+    }
+    await auth.setPassword(ownerId, admin.password, cookie.split('=')[1]!);
+  });
+
   it('stops guessing after 10 failures from one address', async () => {
     for (let i = 0; i < 10; i++) await post('/auth/login', { email: admin.email, password: 'nope' }, '10.0.0.9');
     expect((await post('/auth/login', { email: admin.email, password: admin.password }, '10.0.0.9')).statusCode).toBe(429);

@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AppContext } from '../server.js';
-import { SESSION_DAYS } from '../../services/auth.service.js';
+import { RESET_MINUTES, SESSION_DAYS } from '../../services/auth.service.js';
 
 const COOKIE = 'cc_session';
 const MAX_FAILURES = 10;
@@ -13,6 +13,8 @@ const signupBody = z.object({
   email: z.string().trim().email(),
   password: z.string().min(12).max(200),
 });
+const forgotBody = signupBody.pick({ email: true });
+const resetBody = signupBody.pick({ email: true, password: true }).extend({ code: z.string().min(1).max(200) });
 const setupBody = signupBody.extend({ code: z.string().min(1).max(200) });
 
 function sessionToken(req: FastifyRequest): string | null {
@@ -110,8 +112,33 @@ export function registerAuth(app: FastifyInstance, ctx: AppContext): void {
     return { user };
   });
 
-  // The old password is not asked for: there is no email to reset a forgotten one with,
-  // so a browser that is still signed in is the way back in.
+  // There is no email to send a code with, so it goes to the server log, like the setup code.
+  app.post('/auth/forgot', open, async (req, reply) => {
+    if (blocked(req.ip)) return tooMany(reply);
+    const body = forgotBody.safeParse(req.body);
+    if (!body.success) return deny(reply, 400, 'BadRequest', 'Enter a valid email');
+    countAttempt(req.ip);
+    const code = await ctx.auth.requestReset(body.data.email);
+    // Console only: the code must not land in the logs table.
+    if (code) console.log(`Forgot password: one-time code ${code} (works once, for ${RESET_MINUTES} minutes)`);
+    ctx.log.info('auth', 'password reset requested', { ip: req.ip });
+    return { ok: true }; // the same answer for an unknown email
+  });
+
+  app.post('/auth/reset', open, async (req, reply) => {
+    if (blocked(req.ip)) return tooMany(reply);
+    const body = resetBody.safeParse(req.body);
+    if (!body.success) return deny(reply, 400, 'BadRequest', 'Enter the code and a password of 12 to 200 characters');
+    countAttempt(req.ip);
+    const user = await ctx.auth.resetPassword(body.data);
+    if (!user) return deny(reply, 403, 'Forbidden', 'That code is wrong, already used or too old');
+    failures.delete(req.ip);
+    setCookie(reply, await ctx.auth.startSession(user.id), SESSION_DAYS * 86_400);
+    ctx.log.info('auth', 'password reset with a one-time code', { userId: user.id });
+    return { user };
+  });
+
+  // The old password is not asked for, so a browser that is still signed in is a way back in.
   app.put('/auth/password', async (req, reply) => {
     const body = signupBody.pick({ password: true }).safeParse(req.body);
     if (!body.success) return deny(reply, 400, 'BadRequest', 'Choose a password of 12 to 200 characters');

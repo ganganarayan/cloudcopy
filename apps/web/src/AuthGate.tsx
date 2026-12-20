@@ -5,7 +5,7 @@ import { ConnectPage } from './ConnectPage.js';
 import { Landing, SiteFooter } from './Landing.js';
 import { PasswordInput } from './PasswordInput.js';
 
-type Mode = 'setup' | 'login' | 'signup';
+type Mode = 'setup' | 'login' | 'signup' | 'forgot';
 type State = { kind: 'loading' } | { kind: 'error' } | { kind: 'home' } | { kind: Mode } | { kind: 'in'; user: User };
 
 /** An AI app asks for access here, see ConnectPage. */
@@ -13,7 +13,7 @@ const isConnect = () => location.pathname === '/connect';
 
 /** What a visitor who is not signed in sees at this address. */
 function signedOutView(needsSetup: boolean): 'home' | Mode {
-  const page = { '/signin': 'login', '/signup': 'signup', '/connect': 'login' }[location.pathname] as Mode | undefined;
+  const page = { '/signin': 'login', '/signup': 'signup', '/forgot': 'forgot', '/connect': 'login' }[location.pathname] as Mode | undefined;
   if (!page) return 'home';
   return needsSetup ? 'setup' : page; // nobody can sign in or up before the first super admin exists
 }
@@ -63,6 +63,7 @@ export function AuthGate() {
     if (!isConnect()) history.replaceState({}, '', '/');
     setState({ kind: 'in', user });
   };
+  if (state.kind === 'forgot') return <ForgotForm onDone={enter} />;
   return <AuthForm key={state.kind} mode={state.kind} onDone={enter} />;
 }
 
@@ -72,7 +73,7 @@ const TEXT = {
   signup: { title: 'Sign up for Cloud Copy', button: 'Sign up' },
 } as const;
 
-function AuthForm({ mode, onDone }: { mode: Mode; onDone: (user: User) => void }) {
+function AuthForm({ mode, onDone }: { mode: Exclude<Mode, 'forgot'>; onDone: (user: User) => void }) {
   const isNew = mode !== 'login';
   const [requested, setRequested] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -148,7 +149,10 @@ function AuthForm({ mode, onDone }: { mode: Mode; onDone: (user: User) => void }
         <p className="text-sm text-slate-400">
           {mode === 'login' && (
             <>
-              New here? <a className="underline hover:text-slate-200" href="/signup">Sign up</a>
+              <a className="underline hover:text-slate-200" href="/forgot">Forgot password?</a>
+              <span className="block mt-2">
+                New here? <a className="underline hover:text-slate-200" href="/signup">Sign up</a>
+              </span>
             </>
           )}
           {mode === 'signup' && (
@@ -160,6 +164,70 @@ function AuthForm({ mode, onDone }: { mode: Mode; onDone: (user: User) => void }
           )}
         </p>
       </form>
+      </div>
+      <SiteFooter />
+    </div>
+  );
+}
+
+/** Step 1 asks for a one-time code, step 2 uses it to choose a new password. */
+function ForgotForm({ onDone }: { onDone: (user: User) => void }) {
+  const [email, setEmail] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const form = new FormData(e.currentTarget);
+    const get = (name: string) => String(form.get(name) ?? '');
+    setBusy(true);
+    setError(null);
+    try {
+      if (email === null) {
+        await api.forgotPassword(get('email'));
+        setEmail(get('email'));
+      } else {
+        onDone(await api.resetPassword({ email, code: get('code'), password: get('password') }));
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <div className="flex-1 flex items-center justify-center p-6">
+        <form onSubmit={submit} className="w-full max-w-sm space-y-4 border border-slate-700 rounded-lg p-6 bg-slate-900/40">
+          <h1 className="text-lg font-semibold">{email === null ? 'Forgot password' : 'Choose a new password'}</h1>
+          {email === null ? (
+            <>
+              <p className="text-sm text-slate-400">You get a one-time code from the owner of Cloud Copy, then choose a new password.</p>
+              <Field key="email" name="email" label="Email" type="email" autoComplete="username" />
+            </>
+          ) : (
+            <>
+              <p role="status" className="text-sm text-slate-400">
+                If {email} has an account, a one-time code is now in the server log, where the owner of Cloud Copy can read it. It
+                works once, for 30 minutes.
+              </p>
+              <Field key="code" name="code" label="One-time code" autoComplete="off" />
+              <Field name="password" label="New password (at least 12 characters)" type="password" autoComplete="new-password" minLength={12} />
+            </>
+          )}
+          {error && (
+            <p role="alert" className="text-sm text-red-400">
+              {error}
+            </p>
+          )}
+          <button className="w-full py-2 rounded-lg bg-sky-600 hover:bg-sky-500 font-medium disabled:opacity-40" disabled={busy}>
+            {busy ? 'Please wait…' : email === null ? 'Get a code' : 'Save and sign in'}
+          </button>
+          <p className="text-sm text-slate-400">
+            <a className="underline hover:text-slate-200" href="/signin">Back to sign in</a>
+          </p>
+        </form>
       </div>
       <SiteFooter />
     </div>

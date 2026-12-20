@@ -17,6 +17,9 @@ export interface AuthUser {
   role: 'super_admin' | 'user';
 }
 
+/** A one-time code for a forgotten password works for at least this long, and at most twice as long. */
+export const RESET_MINUTES = 30;
+
 /** Sign-ups waiting at once, so a bot cannot fill the table. */
 const MAX_PENDING = 50;
 
@@ -41,7 +44,7 @@ export class AuthService {
   private readonly lent = new Map<string, AuthUser>();
 
   constructor(
-    config: AppConfig,
+    private readonly config: AppConfig,
     private readonly db: Db,
   ) {
     this.setupCode = createHmac('sha256', Buffer.from(config.CREDENTIALS_KEY, 'base64'))
@@ -176,6 +179,56 @@ export class AuthService {
       )
       .limit(1);
     return row ?? null;
+  }
+
+  /** A one-time code for a forgotten password, or null when no active login has this email. */
+  async requestReset(email: string): Promise<string | null> {
+    const row = await this.resettable(email);
+    return row && this.resetCode(row.user.id, row.passwordHash, 0);
+  }
+
+  /** Sets the new password and signs out every browser. Null when the code is wrong, used or too old. */
+  async resetPassword(input: { email: string; code: string; password: string }): Promise<AuthUser | null> {
+    const row = await this.resettable(input.email);
+    if (!row) return null;
+    const given = sha256(input.code.trim().toLowerCase());
+    const matches = [0, 1].some((age) => timingSafeEqual(given, sha256(this.resetCode(row.user.id, row.passwordHash, age))));
+    if (!matches) return null;
+    const passwordHash = await hashPassword(input.password);
+    return this.db.transaction(async (tx) => {
+      // Only while the old password is still there, so two calls cannot share one code.
+      const changed = await tx
+        .update(users)
+        .set({ passwordHash })
+        .where(and(eq(users.id, row.user.id), eq(users.passwordHash, row.passwordHash)))
+        .returning({ id: users.id });
+      if (!changed[0]) return null;
+      await tx.delete(userSessions).where(eq(userSessions.userId, row.user.id));
+      return row.user;
+    });
+  }
+
+  /**
+   * Derived, not stored, so it survives a restart or the app going to sleep. The saved
+   * password hash is part of it: once the password changes, the code stops working.
+   */
+  private resetCode(userId: string, passwordHash: string, age: number): string {
+    const period = Math.floor(Date.now() / (RESET_MINUTES * 60_000)) - age;
+    return createHmac('sha256', Buffer.from(this.config.CREDENTIALS_KEY, 'base64'))
+      .update(`cloudcopy password reset|${userId}|${passwordHash}|${period}`)
+      .digest('hex')
+      .slice(0, 20);
+  }
+
+  private async resettable(email: string): Promise<{ user: AuthUser; passwordHash: string } | null> {
+    const [row] = await this.db
+      .select({ ...publicUser, passwordHash: users.passwordHash })
+      .from(users)
+      .where(and(eq(users.email, email.toLowerCase()), eq(users.status, 'active')))
+      .limit(1);
+    if (!row?.passwordHash) return null;
+    const { passwordHash, ...user } = row;
+    return { user, passwordHash };
   }
 
   /** Signs out every other browser, in case someone else knew the old password. */

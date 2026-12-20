@@ -76,6 +76,7 @@ There is one app with one address, one sign-in and one database: the one on Rail
 ## Known limits (pragmatic first pass)
 
 - Only a super admin can sign in. On first start the server prints a setup code to its console; open the app and use it once to create the super admin, who takes over any existing accounts and jobs.
+- **Forgot password?** on the sign-in page prints a one-time code to the same console (Railway, the service, Logs). It works once, for 30 minutes, and signs out every other browser.
 - The schema is ready for tenants (tenants, tenant_members, tenant_settings, and a tenant_id on accounts, jobs, events and templates), but no screen creates them yet. A NULL tenant_id means platform level.
 - Drive → MEGA: MEGA cannot continue an upload after a server restart, so a file that was under way starts again (finished files stay). MEGA gives no checksum, so originals in Drive are never deleted. Google Docs, Sheets, Slides and shortcuts are skipped: they are not files.
 - Files keep their original modified date (from the MEGA fingerprint; the MEGA upload time is used only when a file has none).
