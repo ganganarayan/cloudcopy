@@ -53,14 +53,14 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
           {list.servers.map((s) => (
             <option key={s.kind} value={s.kind}>
               {s.label}
-              {s.online ? '' : ' (not connected)'}
+              {s.online ? '' : s.wakes ? ' (asleep)' : ' (not connected)'}
             </option>
           ))}
         </select>
         {selected && (
           <span role="status" className="text-sm flex items-center gap-1.5 text-slate-300">
-            <span aria-hidden="true">{selected.online ? '🟢' : '🟡'}</span>
-            {selected.online ? 'Connected' : 'Not connected right now'}
+            <span aria-hidden="true">{selected.online || selected.wakes ? '🟢' : '🟡'}</span>
+            {selected.online ? 'Connected' : selected.wakes ? 'Asleep: wakes up when a transfer starts, in about a minute' : 'Not connected right now'}
           </span>
         )}
       </div>

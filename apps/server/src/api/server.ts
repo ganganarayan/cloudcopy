@@ -27,6 +27,7 @@ import type { FilesService } from '../services/files.service.js';
 import { registerServerRoutes } from './routes/servers.routes.js';
 import { registerMcpRoutes, registerMcpSettingsRoutes } from './routes/mcp.routes.js';
 import { McpOAuth } from '../mcp/oauth.js';
+import type { ServerWake } from '../services/server-wake.service.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -42,6 +43,7 @@ export interface AppContext {
   settings: SettingsService;
   index: FileIndex;
   files: FilesService;
+  wake: ServerWake;
 }
 
 declare module 'fastify' {

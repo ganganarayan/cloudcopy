@@ -18,6 +18,7 @@ import { TransferEngine } from './engine/engine.js';
 import { buildServer } from './api/server.js';
 import { listenSignals, sendSignals, type NewsSignal, type WorkSignal } from './realtime/signals.js';
 import { startWorker } from './worker.js';
+import { ServerWake } from './services/server-wake.service.js';
 
 // The same program in two roles. With TRANSFER_SERVER set it carries transfers and nothing else.
 // Without it, it is the app: pages, sign-in, lists and the database, and no file data.
@@ -107,7 +108,8 @@ async function runApp(): Promise<void> {
     }
   });
 
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files });
+  const wake = new ServerWake(config, db, log, !remote);
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake });
   const stopListening = remote
     ? listenSignals<NewsSignal>(config.DATABASE_URL, 'news', (n) => {
         if (n.k === 'bus') bus.publish(n.event);

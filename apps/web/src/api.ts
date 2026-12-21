@@ -114,6 +114,15 @@ export interface Settings {
   /** Only for the super admin. The secret itself never leaves the server. */
   google: { clientId: string; secretMask: string | null; redirectUri: string } | null;
   limits: { maxFiles: number; dailyCapGb: number; maxFilesAllowed: number } | null;
+  /** Only for the super admin. The key itself never leaves the server. */
+  wake: { google: WakeSettings | null } | null;
+}
+export interface WakeSettings {
+  project: string;
+  zone: string;
+  instance: string;
+  email: string;
+  keyMask: string;
 }
 /** AI apps that may use Cloud Copy for this user. */
 export interface McpStatus {
@@ -181,7 +190,7 @@ export const SERVER_NAMES: Record<string, string> = { google: 'Google Cloud', or
 export interface ServerList {
   /** Where this user's new transfers run. */
   selected: string;
-  servers: { kind: string; label: string; online: boolean; lastSeenAt: string | null; commit: string | null }[];
+  servers: { kind: string; label: string; online: boolean; wakes: boolean; lastSeenAt: string | null; commit: string | null }[];
 }
 
 /** Fired when the server no longer recognises this browser's session. */
@@ -218,6 +227,8 @@ export const api = {
     putJson('/settings/google', { clientId, clientSecret }).then((r) =>
       json<{ google: NonNullable<Settings['google']>; check: GoogleCheck }>(r),
     ),
+  saveWake: (input: { project: string; zone: string; instance: string; key?: string }) =>
+    putJson('/settings/wake/google', input).then((r) => json<{ wake: WakeSettings; status: string }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>
     putJson('/settings/limits', { maxFiles, dailyCapGb })
       .then((r) => json<{ limits: NonNullable<Settings['limits']> }>(r))

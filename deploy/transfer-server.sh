@@ -75,5 +75,16 @@ cp "$APP_DIR/deploy/transfer-server.service" /etc/systemd/system/cloudcopy@.serv
 systemctl daemon-reload
 systemctl enable "cloudcopy@$NAME"
 systemctl restart "cloudcopy@$NAME"
+
+# A Google Cloud machine is paid by the hour, so it may turn itself off when idle. It only
+# does once /etc/cloudcopy/autosleep exists: create that after the app can turn it on again
+# (Settings > Google Cloud machine). Oracle's machine is free and stays on.
+if [[ "$SERVER" == "google" ]]; then
+  command -v psql >/dev/null 2>&1 || apt-get install -y postgresql-client
+  install -m 755 "$APP_DIR/deploy/autosleep.sh" /usr/local/bin/cloudcopy-autosleep
+  cp "$APP_DIR/deploy/cloudcopy-autosleep.service" "$APP_DIR/deploy/cloudcopy-autosleep.timer" /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now cloudcopy-autosleep.timer
+fi
 sleep 5
 systemctl --no-pager --lines=0 status "cloudcopy@$NAME" | head -4

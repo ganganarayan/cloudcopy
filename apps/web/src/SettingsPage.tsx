@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions } from './api.js';
+import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -33,6 +33,7 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       <DefaultsSection saved={settings.transferDefaults} onToast={onToast} onDefaults={onDefaults} />
       <McpSection onToast={onToast} />
       <PasswordSection email={email} onToast={onToast} />
+      {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
     </div>
   );
@@ -144,6 +145,93 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
         {check && (
           <p role="status" className={`text-sm ${CHECK[check].color}`}>
             {CHECK[check].text}
+          </p>
+        )}
+      </form>
+    </Section>
+  );
+}
+
+const MACHINE_STATE: Record<string, string> = {
+  RUNNING: 'it is on right now',
+  TERMINATED: 'it is asleep right now',
+  STOPPING: 'it is going to sleep right now',
+  STAGING: 'it is starting right now',
+  PROVISIONING: 'it is starting right now',
+  SUSPENDED: 'it is suspended right now',
+};
+
+function WakeSection({ saved, onToast }: SectionProps & { saved: WakeSettings | null }) {
+  const [wake, setWake] = useState(saved);
+  const [project, setProject] = useState(saved?.project ?? '');
+  const [zone, setZone] = useState(saved?.zone ?? '');
+  const [instance, setInstance] = useState(saved?.instance ?? '');
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setStatus(null);
+    try {
+      const r = await api.saveWake({ project: project.trim(), zone: zone.trim(), instance: instance.trim(), key: key.trim() || undefined });
+      setWake(r.wake);
+      setProject(r.wake.project);
+      setKey('');
+      setStatus(r.status);
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section
+      title="Google Cloud machine: sleep and wake"
+      text="The Google Cloud transfer server turns itself off 5 minutes after its last transfer, so it costs nothing while idle. With this key the app turns it on again when you start a transfer on it."
+    >
+      <form onSubmit={submit} className="space-y-4">
+        <div className="grid sm:grid-cols-3 gap-3">
+          <Labelled label="Project ID" hint="Empty: the project of the key.">
+            <input className={input} autoComplete="off" value={project} onChange={(e) => setProject(e.target.value)} />
+          </Labelled>
+          <Labelled label="Zone">
+            <input className={input} required autoComplete="off" placeholder="us-central1-a" value={zone} onChange={(e) => setZone(e.target.value)} />
+          </Labelled>
+          <Labelled label="Machine name">
+            <input className={input} required autoComplete="off" value={instance} onChange={(e) => setInstance(e.target.value)} />
+          </Labelled>
+        </div>
+        <Labelled
+          label="Service account key (JSON)"
+          hint={
+            wake ? (
+              <>
+                Saved: <span className="font-mono text-slate-200">{wake.keyMask}</span> of {wake.email}. Leave the field empty to keep it.
+              </>
+            ) : (
+              'Make a service account with the role Compute Instance Admin, add a JSON key to it, and paste the whole file here.'
+            )
+          }
+        >
+          <PasswordInput
+            className={input}
+            name="wake-key"
+            autoComplete="off"
+            required={!wake}
+            placeholder={wake ? 'Paste a new key to replace it' : 'Paste the JSON key file'}
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+          />
+        </Labelled>
+        <button className={save} disabled={busy}>
+          {busy ? 'Checking with Google…' : 'Save and check'}
+        </button>
+        {status && (
+          <p role="status" className="text-sm text-emerald-400">
+            Saved. Google accepts the key and finds the machine: {MACHINE_STATE[status] ?? status.toLowerCase()}.
           </p>
         )}
       </form>

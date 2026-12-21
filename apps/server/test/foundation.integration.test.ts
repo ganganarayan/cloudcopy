@@ -1,3 +1,4 @@
+import { ServerWake } from '../src/services/server-wake.service.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -137,7 +138,7 @@ describe('http server', () => {
     const index = new FileIndex(handle.db, registry, log);
     const app = await buildServer({
       index,
-      files: new FilesService(handle.db, index, registry, log),
+      files: new FilesService(handle.db, index, registry, log), wake: new ServerWake(config, handle.db, log, true),
       config,
       db: handle.db,
       log,

@@ -1,6 +1,7 @@
 import { eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { settings, transferServers } from '../db/schema.js';
+import type { ServerWake } from './server-wake.service.js';
 
 /** Machines that can carry a transfer. The app itself never does: file data goes from cloud to cloud through one of these. */
 export const TRANSFER_SERVERS = ['google', 'oracle'] as const;
@@ -16,6 +17,8 @@ export class TransferServers {
     private readonly db: Db,
     /** Development: this process carries the transfers itself, so every choice works. */
     private readonly local = false,
+    /** Turns a sleeping server on. Left out on the transfer servers themselves. */
+    private readonly wake?: ServerWake,
   ) {}
 
   async list() {
@@ -27,6 +30,8 @@ export class TransferServers {
         online: sql<boolean>`${transferServers.lastSeenAt} > now() - make_interval(secs => ${SILENT_SEC})`,
       })
       .from(transferServers);
+    const wakes = new Set<TransferServer>();
+    for (const kind of TRANSFER_SERVERS) if (await this.wake?.configured(kind)) wakes.add(kind);
     return TRANSFER_SERVERS.map((kind) => {
       const row = rows.find((r) => r.kind === kind);
       return {
@@ -35,6 +40,8 @@ export class TransferServers {
         online: this.local || (row?.online ?? false),
         lastSeenAt: row?.lastSeenAt ?? null,
         commit: row?.commit ?? null,
+        /** Off, but the app turns it on when a transfer is started for it. */
+        wakes: wakes.has(kind),
       };
     });
   }

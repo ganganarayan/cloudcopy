@@ -28,6 +28,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       transferDefaults: await settings.transferDefaults(req.user.id),
       google: admin ? settings.google() : null,
       limits: admin ? settings.limits() : null,
+      wake: admin ? { google: await ctx.wake.view('google') } : null,
     };
   });
 
@@ -58,6 +59,26 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     ctx.engine.settingsChanged();
     ctx.log.info('auth', 'Google client settings saved', { by: req.user.id });
     return { google: settings.google(), check: await settings.checkGoogle() };
+  });
+
+  // Where the Google Cloud machine is, and a key that may turn it on.
+  app.put('/settings/wake/google', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({
+        project: z.string().trim().max(100).optional(),
+        zone: z.string().trim().regex(/^[a-z0-9-]{1,63}$/),
+        instance: z.string().trim().regex(/^[a-z0-9-]{1,63}$/),
+        /** Left out to keep the saved one. */
+        key: z.string().trim().max(10_000).optional(),
+      })
+      .safeParse(req.body);
+    if (!b.success) return bad(reply, 'Enter the zone and machine name as Google Cloud shows them, for example us-central1-a');
+    try {
+      const { view, status } = await ctx.wake.save('google', { ...b.data, key: b.data.key || undefined }, req.user.id);
+      return { wake: view, status };
+    } catch (err) {
+      return bad(reply, (err as Error).message);
+    }
   });
 
   app.put('/settings/limits', superAdminOnly, async (req, reply) => {

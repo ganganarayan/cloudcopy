@@ -1,0 +1,11 @@
+# Installed by transfer-server.sh on a machine that may sleep. See autosleep.sh.
+
+[Unit]
+Description=Turn the transfer server off when it has no transfers
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

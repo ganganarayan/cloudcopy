@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { AppContext } from '../server.js';
 import { jobFiles, jobs, providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
-import { SERVER_LABELS, TRANSFER_SERVERS, TransferServers } from '../../services/transfer-servers.service.js';
+import { SERVER_LABELS, TRANSFER_SERVERS, TransferServers, type TransferServer } from '../../services/transfer-servers.service.js';
 
 const selectionEntry = z.object({
   nodeId: z.string(),
@@ -28,7 +28,7 @@ const createJobBody = z.object({
 const notFound = { statusCode: 404, error: 'NotFound', message: 'job not found' };
 
 export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
-  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers);
+  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake);
 
   async function ownJob(userId: string, id: string) {
     const rows = await ctx.db
@@ -50,7 +50,8 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     }
     const server = body.server ?? (await servers.selected(req.user.id));
-    if (!(await servers.list()).some((s) => s.kind === server && s.online)) {
+    // A sleeping server is turned on: the transfer waits in line until it is up.
+    if (!(await servers.list()).some((s) => s.kind === server && (s.online || s.wakes))) {
       return reply.status(409).send({
         statusCode: 409,
         error: 'Conflict',
@@ -58,6 +59,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       });
     }
     const id = await ctx.engine.createJob({ userId: req.user.id, ...body, server });
+    ctx.wake.nudge(server);
     return reply.status(201).send({ id });
   });
 
@@ -125,8 +127,10 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
   for (const action of ['pause', 'resume', 'cancel', 'retry'] as const) {
     app.post(`/jobs/:id/${action}`, async (req, reply) => {
       const { id } = req.params as { id: string };
-      if (!(await ownJob(req.user.id, id))) return reply.status(404).send(notFound);
+      const job = await ownJob(req.user.id, id);
+      if (!job) return reply.status(404).send(notFound);
       await ctx.engine[action](id);
+      if (action === 'resume' || action === 'retry') ctx.wake.nudge(job.server as TransferServer);
       return { ok: true };
     });
   }
@@ -136,7 +140,8 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
   for (const [action, method] of Object.entries(fileActions)) {
     app.post(`/jobs/:id/files/:fileId/${action}`, async (req, reply) => {
       const { id, fileId } = req.params as { id: string; fileId: string };
-      const file = (await ownJob(req.user.id, id))
+      const job = await ownJob(req.user.id, id);
+      const file = job
         ? await ctx.db
             .select({ id: jobFiles.id })
             .from(jobFiles)
@@ -145,6 +150,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
         : [];
       if (!file[0]) return reply.status(404).send(notFound);
       await ctx.engine[method as (typeof fileActions)[keyof typeof fileActions]](fileId);
+      if (action === 'resume') ctx.wake.nudge(job!.server as TransferServer);
       return { ok: true };
     });
   }
