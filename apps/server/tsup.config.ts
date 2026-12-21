@@ -1,7 +1,8 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/index.ts'],
+  // The transfer worker is its own file: worker threads load it by path (see engine/pipe.ts).
+  entry: { index: 'src/index.ts', 'pipe.worker': 'src/engine/pipe.worker.ts' },
   format: 'esm',
   target: 'node20',
   outDir: 'dist',

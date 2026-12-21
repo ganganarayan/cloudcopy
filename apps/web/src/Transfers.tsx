@@ -51,6 +51,68 @@ const route = (accounts: Account[], j: Job) =>
 /** Runs an action, then refreshes. Errors are shown, never lost. */
 const runner = (s: Shared) => (work: Promise<unknown>) => void work.then(s.onChanged, (e: Error) => s.onError(e.message));
 
+// ── Pause and resume ────────────────────────────────────────────────────────────
+
+/** Jobs that can be paused now. Ones still listing their files finish that first. */
+const pausable = (j: Job) => j.state === 'running' || j.state === 'retrying';
+
+/**
+ * Pause all and Resume all. A paused transfer keeps every copied file, and each file
+ * half-way through keeps its place: it goes on from there when resumed.
+ */
+export function PauseAll({ jobs, ...shared }: Shared & { jobs: Job[] }) {
+  const run = runner(shared);
+  const toPause = jobs.filter(pausable);
+  const toResume = jobs.filter((j) => j.state === 'paused');
+  const all = (list: Job[], action: 'pause' | 'resume') => run(Promise.all(list.map((j) => api.jobAction(j.id, action))));
+  // With one transfer its own buttons are enough.
+  if (jobs.length < 2 || (toPause.length === 0 && toResume.length === 0)) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {toPause.length > 0 && <Btn label={`Pause all (${toPause.length})`} onClick={() => all(toPause, 'pause')} />}
+      {toResume.length > 0 && <Btn label={`Resume all (${toResume.length})`} onClick={() => all(toResume, 'resume')} />}
+    </div>
+  );
+}
+
+/** A short list of the transfers in progress, for the Transfers page. */
+export function ActiveStrip({ jobs, onOpen, ...shared }: Shared & { jobs: Job[]; onOpen: () => void }) {
+  const run = runner(shared);
+  const current = jobs.filter(isActive).reverse();
+  if (current.length === 0) return null;
+  return (
+    <section aria-labelledby="active-strip" className="border border-slate-700 rounded-lg p-4 bg-slate-900/40 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="active-strip" className="text-sm font-semibold text-slate-400 uppercase">
+          In progress
+        </h2>
+        <div className="flex items-center gap-2">
+          <PauseAll jobs={current} {...shared} />
+          <button className="text-xs underline text-slate-300" onClick={onOpen}>
+            See Current Transfers
+          </button>
+        </div>
+      </div>
+      <ul className="space-y-2">
+        {current.map((j) => {
+          const pct = j.totalBytes > 0 ? Math.min(100, (j.transferredBytes / j.totalBytes) * 100) : 0;
+          const [text, color] = stateText(j, true);
+          return (
+            <li key={j.id} className="flex flex-wrap items-center gap-3 text-sm">
+              <span className="min-w-0 flex-1 truncate">{j.name}</span>
+              <span className="tabular-nums text-slate-400">{Math.floor(pct)}%</span>
+              <span className="tabular-nums text-slate-400">{formatSpeed(j.speedBps)[0]}</span>
+              <span className={`text-xs px-2 py-0.5 rounded ${color}`}>{text}</span>
+              {pausable(j) && <Btn label="Pause" onClick={() => run(api.jobAction(j.id, 'pause'))} />}
+              {j.state === 'paused' && <Btn label="Resume" onClick={() => run(api.jobAction(j.id, 'resume'))} />}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 // ── Current Transfers ───────────────────────────────────────────────────────────
 
 export function CurrentTransfers({ jobs, onLog, ...shared }: Shared & { jobs: Job[]; onLog: () => void }) {
@@ -80,9 +142,15 @@ export function CurrentTransfers({ jobs, onLog, ...shared }: Shared & { jobs: Jo
   ];
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-xl font-semibold">Current Transfers</h2>
-        <p className="text-sm text-slate-400 mt-1">They run on the servers. You can close this window and they go on.</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold">Current Transfers</h2>
+          <p className="text-sm text-slate-400 mt-1">
+            They run on the servers. You can close this window and they go on. A paused transfer keeps what it copied,
+            and each file goes on from where it stopped.
+          </p>
+        </div>
+        <PauseAll jobs={current} {...shared} />
       </div>
       <dl className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {stats.map(([label, value, detail]) => (
@@ -106,6 +174,7 @@ export function CurrentTransfers({ jobs, onLog, ...shared }: Shared & { jobs: Jo
 
 function stateText(j: Job, someoneRuns: boolean): [string, string] {
   if (j.state === 'paused') return ['Paused', 'bg-amber-900 text-amber-200'];
+  if (j.state === 'retrying') return ['Retrying', 'bg-amber-900 text-amber-200'];
   if (j.state !== 'running') return ['Listing files', 'bg-slate-700 text-slate-200'];
   if (j.activeFiles > 0) return ['Running', 'bg-sky-900 text-sky-200'];
   if (j.conflicts > 0 && j.completedFiles + j.failedFiles + j.conflicts >= j.totalFiles) return ['Needs your choice', 'bg-amber-900 text-amber-200'];
@@ -138,7 +207,7 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
         </div>
         <div className="flex items-center gap-2">
           <span className={`text-xs px-2 py-0.5 rounded ${color}`}>{text}</span>
-          {j.state === 'running' && <Btn label="Pause" onClick={() => run(api.jobAction(j.id, 'pause'))} />}
+          {pausable(j) && <Btn label="Pause" onClick={() => run(api.jobAction(j.id, 'pause'))} />}
           {j.state === 'paused' && <Btn label="Resume" onClick={() => run(api.jobAction(j.id, 'resume'))} />}
           <Btn label="Cancel" onClick={() => run(api.jobAction(j.id, 'cancel'))} />
         </div>

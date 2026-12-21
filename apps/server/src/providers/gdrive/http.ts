@@ -29,16 +29,20 @@ export async function driveError(res: Response, context: string): Promise<Provid
   } catch {
     /* ignore */
   }
-  const retryAfter = res.headers.get('retry-after');
+  return driveErrorFrom(res.status, body, res.headers.get('retry-after'), context);
+}
+
+/** The same, from a reply that was already read (a worker thread made the request). */
+export function driveErrorFrom(status: number, body: string, retryAfter: string | null, context: string): ProviderError {
   const retryAfterMs = retryAfter ? Number(retryAfter) * 1000 : undefined;
-  let code = classifyHttpStatus(res.status, retryAfterMs);
+  let code = classifyHttpStatus(status, retryAfterMs);
   // Refine 403: distinguish hard quota (daily cap) from transient rate limiting.
-  if (res.status === 403) {
+  if (status === 403) {
     if (/rateLimitExceeded|userRateLimitExceeded/i.test(body)) code = 'rate_limited';
     else if (/quotaExceeded|storageQuotaExceeded|dailyLimitExceeded/i.test(body)) code = 'quota_exceeded';
     else code = 'auth_invalid';
   }
-  return new ProviderError(code, `Drive ${context} failed: ${res.status} ${body.slice(0, 300)}`, {
+  return new ProviderError(code, `Drive ${context} failed: ${status} ${body.slice(0, 300)}`, {
     retryAfterMs,
   });
 }

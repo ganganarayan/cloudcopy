@@ -14,13 +14,14 @@ import {
   type ProviderCredentials,
   type ProviderCapabilities,
   type QuotaInfo,
+  type RawReply,
   type UploadMeta,
   type UploadProbe,
   type UploadSession,
 } from '@cloudcopy/provider-sdk';
 import { guardDownload } from '../stream.js';
 import { withRetry } from '../../engine/retry.js';
-import { driveError, driveFetch, parseCommittedOffset } from './http.js';
+import { driveError, driveErrorFrom, driveFetch, parseCommittedOffset } from './http.js';
 import { createOAuthClient, exchangeCode, type GoogleOAuthConfig } from './oauth.js';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3';
@@ -336,6 +337,21 @@ export class GDriveProvider implements CloudProvider {
       return { done: true, file };
     }
     throw await driveError(res, 'uploadChunk');
+  }
+
+  rawUploadUrl(session: UploadSession): string {
+    // The resumable session address carries its own authorisation: no token needed.
+    return session.sessionUri;
+  }
+
+  async rawUploadResult(reply: RawReply): Promise<ChunkResult> {
+    if (reply.status === 308) return { done: false, committedOffset: parseCommittedOffset(reply.range) };
+    if (reply.status === 200 || reply.status === 201) {
+      const done = JSON.parse(reply.body) as { id: string };
+      const file = await this.getMetadata(String(done.id)).catch(() => mapFile(done));
+      return { done: true, file };
+    }
+    throw driveErrorFrom(reply.status, reply.body, reply.retryAfter, 'uploadChunk');
   }
 
   async probeUpload(session: UploadSession, totalSize: number): Promise<UploadProbe> {

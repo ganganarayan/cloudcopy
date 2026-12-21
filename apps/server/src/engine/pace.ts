@@ -65,7 +65,7 @@ export class LegClock {
 }
 
 /** The same values, with the waiting for each one timed. */
-export async function* timed(source: AsyncIterator<Buffer>, clock: LegClock): AsyncGenerator<Buffer> {
+export async function* timed<T extends { length: number }>(source: AsyncIterator<T>, clock: LegClock): AsyncGenerator<T> {
   for (;;) {
     const r = await clock.run(
       () => source.next(),

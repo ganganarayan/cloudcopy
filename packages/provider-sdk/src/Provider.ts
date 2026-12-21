@@ -30,6 +30,25 @@ export type ChunkResult =
   | { done: false; committedOffset: number }
   | { done: true; file: CloudObject };
 
+/** Raw bytes of a source file: a plain URL taking `/start-end` ranges, AES-128-CTR encrypted. */
+export interface RawSource {
+  url: string;
+  /** 16-byte AES key. */
+  key: Buffer;
+  /** 8-byte CTR nonce; the counter is the byte offset / 16. */
+  nonce: Buffer;
+  size: number;
+}
+
+/** What came back from a raw chunk PUT. */
+export interface RawReply {
+  status: number;
+  /** The Range header, lower-cased name. */
+  range: string | null;
+  retryAfter: string | null;
+  body: string;
+}
+
 export interface UploadProbe {
   status: 'open' | 'completed' | 'expired';
   /** Bytes durably committed by the provider (valid when status==='open'). */
@@ -97,6 +116,16 @@ export interface CloudProvider {
 
   /** Ranged decrypted/plain download stream. Range required when capabilities.rangeDownload. */
   downloadStream(id: string, range?: ByteRange): Promise<Readable>;
+
+  /**
+   * Where the raw bytes are and how to decrypt them, so a worker thread can download
+   * them without going through this provider. Only sources that support it.
+   */
+  rawDownload?(id: string): Promise<RawSource>;
+  /** The address a worker thread PUTs chunks to (with Content-Range), for this session. */
+  rawUploadUrl?(session: UploadSession): string;
+  /** Turn the reply to such a PUT into a chunk result, or throw the right error. */
+  rawUploadResult?(reply: RawReply): Promise<ChunkResult>;
 
   createUpload(meta: UploadMeta): Promise<UploadSession>;
   /** Upload one chunk. Sequential offsets unless capabilities.parallelUpload. */

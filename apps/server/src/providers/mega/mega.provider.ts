@@ -13,6 +13,7 @@ import {
   type ProviderCredentials,
   type ProviderCapabilities,
   type QuotaInfo,
+  type RawSource,
   type UploadMeta,
   type UploadProbe,
   type UploadSession,
@@ -111,6 +112,16 @@ export function toProviderError(err: unknown, context: string): ProviderError {
   if (/EAGAIN|ETEMPUNAVAIL|ERATELIMIT|ETOOMANY|rate limit/i.test(msg)) return new ProviderError('rate_limited', `MEGA ${context}: ${msg}`, { cause: err });
   if (/ENOENT|not found/i.test(msg)) return new ProviderError('not_found', `MEGA ${context}: ${msg}`, { cause: err });
   return new ProviderError('unknown', `MEGA ${context}: ${msg}`, { cause: err });
+}
+
+/**
+ * A MEGA file key is 32 bytes: the AES key is the first 16 XOR the last 16, and the CTR
+ * nonce is bytes 16 to 24.
+ */
+export function megaKeyParts(fileKey: Buffer): { key: Buffer; nonce: Buffer } {
+  const key = Buffer.alloc(16);
+  for (let i = 0; i < 16; i++) key[i] = fileKey[i]! ^ (fileKey.length >= 32 ? fileKey[16 + i]! : 0);
+  return { key, nonce: Buffer.from(fileKey.subarray(16, 24)) };
 }
 
 /** See guardDownload: the same, with MEGA's errors translated. */
@@ -280,6 +291,29 @@ export class MegaProvider implements CloudProvider {
     // megajs `end` is the inclusive last byte; our ByteRange.end is exclusive.
     const opts = { ...DOWNLOAD, ...(range ? { start: range.start, end: range.end - 1 } : {}) };
     return guardStream(() => node.download(opts));
+  }
+
+  /**
+   * The download address and key of a file, so a worker thread can fetch ranges and
+   * decrypt them natively. The address is fresh for each call.
+   */
+  async rawDownload(id: string): Promise<RawSource> {
+    const storage = this.ensure();
+    const node = storage.files[id];
+    if (!node) throw new ProviderError('not_found', `MEGA node ${id} not found`);
+    const key = node.key;
+    if (!key || key.length < 24) throw new ProviderError('unknown', `MEGA node ${id} has no file key`);
+    let res: { g?: unknown; s?: unknown };
+    try {
+      const api = storage.api as unknown as { request(json: Record<string, unknown>): Promise<{ g?: unknown; s?: unknown }> };
+      res = await api.request({ a: 'g', g: 1, ssl: 0, n: id });
+    } catch (err) {
+      throw toProviderError(err, 'rawDownload');
+    }
+    if (typeof res.g !== 'string' || !res.g.startsWith('http')) {
+      throw new ProviderError('rate_limited', 'MEGA gave no download address, maybe a rate limit');
+    }
+    return { url: res.g, ...megaKeyParts(key), size: Number(res.s ?? node.size ?? 0) };
   }
 
   // ── destination ops ──

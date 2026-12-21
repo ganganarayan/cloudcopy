@@ -21,6 +21,19 @@ import { basename, filterReason, uniqueName } from './filter.js';
 import { planFolder, type PlannedFile } from './conflicts.js';
 import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
+import { PipeClient, pipeAvailable } from './pipe.js';
+
+/** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
+interface Piece {
+  offset: number;
+  length: number;
+  put(skip: number): Promise<ChunkResult>;
+  release(): void;
+}
+
+async function* mapIter<A, B>(source: AsyncIterable<A>, fn: (a: A) => B): AsyncGenerator<B> {
+  for await (const a of source) yield fn(a);
+}
 
 const MAX_FILE_ATTEMPTS = 5;
 /** A destination that keeps losing its upload must not have the file sent to it forever. */
@@ -827,6 +840,7 @@ export class TransferEngine {
     const opts = parseTransferOptions(job.options);
     let progressed = false;
     let stream: Readable | undefined;
+    let pipe: PipeClient | undefined;
     await this.events.append('FileStarted', { fileId: file.id, path: file.sourcePath }, job.userId);
     try {
       const [source, dest] = await Promise.all([
@@ -860,22 +874,52 @@ export class TransferEngine {
       let lastEmit = 0;
       const startedAt = Date.now();
 
-      stream = await source.downloadStream(file.sourceNodeId, { start: offset, end: file.sizeBytes });
       const pace = this.paceOf(file.jobId);
-      // The next chunks are downloaded while this one is uploaded. One in the upload plus
-      // those waiting stay within the chunks per file that the memory budget allows.
-      const ahead = Math.max(1, Math.min(READ_AHEAD, this.config.engine.chunksPerFile - 1));
-      const chunks = readAhead(timed(chunkStream(stream, file.chunkSize), pace.down), ahead);
+      let pieces: AsyncGenerator<Piece>;
+      // MEGA to Drive: the bytes go through a worker thread, never through this one.
+      const raw =
+        offset < file.sizeBytes && offset % 16 === 0 && source.rawDownload && dest.rawUploadUrl && dest.rawUploadResult && pipeAvailable()
+          ? await source.rawDownload(file.sourceNodeId)
+          : null;
+      if (raw) {
+        const p = (pipe = new PipeClient(
+          { ...raw, size: file.sizeBytes },
+          { start: offset, uploadUrl: dest.rawUploadUrl!(session), md5: committedOffset === 0 },
+        ));
+        pieces = mapIter(timed(p.chunks(), pace.down), (c) => ({
+          offset: c.offset,
+          length: c.length,
+          put: async (skip: number) => dest.rawUploadResult!(await p.put(c.offset, skip)),
+          release: () => p.release(c.offset),
+        }));
+      } else {
+        stream = await source.downloadStream(file.sourceNodeId, { start: offset, end: file.sizeBytes });
+        // The next chunks are downloaded while this one is uploaded. One in the upload plus
+        // those waiting stay within the chunks per file that the memory budget allows.
+        const ahead = Math.max(1, Math.min(READ_AHEAD, this.config.engine.chunksPerFile - 1));
+        let at = offset;
+        pieces = mapIter(readAhead(timed(chunkStream(stream, file.chunkSize), pace.down), ahead), (buf) => {
+          const o = at;
+          at += buf.length;
+          md5?.update(buf);
+          return {
+            offset: o,
+            length: buf.length,
+            put: (skip: number) => dest.uploadChunk(session, buf.subarray(skip), o + skip, file.sizeBytes),
+            release: () => {},
+          };
+        });
+      }
 
-      for await (const chunk of chunks) {
+      for await (const chunk of pieces) {
         if (signal.aborted || this.pausedJobs.has(file.jobId)) {
           throw new ProviderError('network', 'aborted/paused mid-file');
         }
-        md5?.update(chunk);
         const result = await pace.up.run(
           () => this.sendChunk(dest, session, chunk, offset, file, signal),
           () => chunk.length,
         );
+        chunk.release();
         if (Date.now() - pace.savedAt > PACE_SAVE_MS) await this.savePace(file.jobId);
         offset += chunk.length;
         progressed = true;
@@ -891,11 +935,14 @@ export class TransferEngine {
           destMd5 = result.file.checksum?.value;
           await this.addAccountUsage(job.destAccountId, chunk.length);
         } else {
-          await this.checkpoint(file.id, session.sessionUri, offset);
           // Count this chunk against the destination account's daily cap. If the
           // account just crossed the cap, stop here and requeue: the file keeps
           // its checkpoint and resumes automatically once the 24h window resets.
-          const usage = await this.addAccountUsage(job.destAccountId, chunk.length);
+          // Both go to the database at once: it is on another machine.
+          const [, usage] = await Promise.all([
+            this.checkpoint(file.id, session.sessionUri, offset),
+            this.addAccountUsage(job.destAccountId, chunk.length),
+          ]);
           if (usage.capped) {
             await this.db
               .update(jobFiles)
@@ -931,7 +978,7 @@ export class TransferEngine {
         destMd5 = finalized.checksum?.value;
       }
 
-      const localMd5 = md5?.digest('hex');
+      const localMd5 = pipe ? pipe.md5 : md5?.digest('hex');
       if (localMd5 && !destMd5) {
         // The reply that carried the checksum was lost: ask for it.
         const doneId = destFileId;
@@ -962,6 +1009,7 @@ export class TransferEngine {
       await this.handleFileError(file, job.userId, err, progressed);
     } finally {
       stream?.destroy(); // also ends a chunk that was being read ahead
+      pipe?.close();
       await this.savePace(file.jobId);
     }
   }
@@ -1085,7 +1133,7 @@ export class TransferEngine {
   private async sendChunk(
     dest: CloudProvider,
     session: UploadSession,
-    chunk: Buffer,
+    chunk: Piece,
     offset: number,
     file: ClaimedFile,
     signal: AbortSignal,
@@ -1112,7 +1160,7 @@ export class TransferEngine {
           }
           const before = sent;
           unsure = true;
-          const result = await dest.uploadChunk(session, chunk.subarray(sent), offset + sent, file.sizeBytes);
+          const result = await chunk.put(sent);
           if (result.done) return result;
           take(result.committedOffset);
           unsure = false;

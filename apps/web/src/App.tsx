@@ -8,7 +8,7 @@ import { PAGE_IDS, pageFromUrl, PAGES, type Page } from './pages.js';
 import { IndexBar, useIndexStatus } from './IndexBar.js';
 import { TrashPage } from './TrashPage.js';
 import { TransferPanel } from './TransferPanel.js';
-import { CurrentTransfers, isActive, TransferLog, type FileProgress } from './Transfers.js';
+import { ActiveStrip, CurrentTransfers, isActive, TransferLog, type FileProgress } from './Transfers.js';
 
 export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -29,7 +29,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
   const goTo = (p: Page) => {
     history.pushState({}, '', PAGES[p].path);
     setPage(p);
-    if (p === 'current' || p === 'log') refreshJobs();
+    if (p === 'current' || p === 'log' || p === 'transfers') refreshJobs();
   };
 
   useEffect(() => {
@@ -173,6 +173,7 @@ export function App({ user, onSignOut }: { user: User; onSignOut: () => void }) 
         {/* Stays in place behind the other pages, so open folders and ticked files are not lost. */}
         <div hidden={page !== 'transfers'} className="space-y-8">
         {user.role === 'super_admin' && <AccessRequests onToast={say} />}
+        <ActiveStrip jobs={jobs} onOpen={() => goTo('current')} {...shared} />
         <Accounts
           megaAccounts={megaAccounts}
           driveAccounts={driveAccounts}
