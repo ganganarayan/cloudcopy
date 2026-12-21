@@ -769,7 +769,12 @@ describe('lost connections and damaged copies', () => {
     };
     const r = await run(source, dest, ['n3'], { operation: 'move' });
     expect(r.state).toBe('completed');
-    expect(starts).toEqual([0, 524_288]);
+    // Resumed from a checkpoint, not from the start. Which one depends on how far the
+    // download had read ahead when the connection went down.
+    expect(starts).toHaveLength(2);
+    expect(starts[0]).toBe(0);
+    expect(starts[1]).toBeGreaterThan(0);
+    expect(starts[1]! % 262_144).toBe(0);
     expect(content(dest)[0]!.equals(genBytes(SIZE, 5))).toBe(true);
     expect(source.deleted).toEqual([]); // resumed, so no checksum of the whole file: source kept
   });

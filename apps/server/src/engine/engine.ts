@@ -88,12 +88,16 @@ async function* chunkStream(stream: Readable, chunkSize: number): AsyncGenerator
   if (len > 0) yield Buffer.concat(parts, len);
 }
 
+/** Chunks downloaded ahead of the upload, at most. */
+const READ_AHEAD = 3;
+
 /**
  * In-process transfer engine backed by a Postgres SKIP LOCKED queue.
  * Streams MEGA→Drive in bounded chunks with per-chunk checkpoints, so a restart
  * resumes from committed_offset instead of re-uploading. Single-process for now;
  * Redis Streams + multi-worker slot in later without schema changes.
  */
+
 export class TransferEngine {
   private readonly workerId = `worker-${randomUUID().slice(0, 8)}`;
   private readonly limit: ReturnType<typeof pLimit>;
@@ -858,8 +862,10 @@ export class TransferEngine {
 
       stream = await source.downloadStream(file.sourceNodeId, { start: offset, end: file.sizeBytes });
       const pace = this.paceOf(file.jobId);
-      // The next chunk is downloaded while this one is uploaded.
-      const chunks = readAhead(timed(chunkStream(stream, file.chunkSize), pace.down));
+      // The next chunks are downloaded while this one is uploaded. One in the upload plus
+      // those waiting stay within the chunks per file that the memory budget allows.
+      const ahead = Math.max(1, Math.min(READ_AHEAD, this.config.engine.chunksPerFile - 1));
+      const chunks = readAhead(timed(chunkStream(stream, file.chunkSize), pace.down), ahead);
 
       for await (const chunk of chunks) {
         if (signal.aborted || this.pausedJobs.has(file.jobId)) {

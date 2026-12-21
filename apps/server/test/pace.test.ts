@@ -22,6 +22,23 @@ describe('reading ahead', () => {
     expect(got).toEqual([0, 1, 2, 3, 4]);
   });
 
+  it('fetches up to depth values ahead, in order', async () => {
+    let asked = 0;
+    async function* source() {
+      for (let i = 0; i < 8; i++) {
+        asked++;
+        yield i;
+      }
+    }
+    const got: number[] = [];
+    for await (const v of readAhead(source(), 3)) {
+      await new Promise((r) => setTimeout(r, 15));
+      expect(asked).toBe(Math.min(8, v + 4));
+      got.push(v);
+    }
+    expect(got).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
   it('hands out what arrived before an error, then the error', async () => {
     async function* source() {
       yield 1;

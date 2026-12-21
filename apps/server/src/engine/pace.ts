@@ -1,18 +1,21 @@
 /**
- * Hands out values one ahead: while the caller works on one, the next is already being
- * fetched. Never more than one waits, so memory use stays bounded.
+ * Hands out values ahead: while the caller works on one, up to `depth` more are already
+ * being fetched. Never more than `depth` wait, so memory use stays bounded.
+ *
+ * Far sources need more than one: when the download stops each time the upload is slower,
+ * its connections sit idle, and after a pause the network starts them slowly again.
  */
-export async function* readAhead<T>(source: AsyncIterator<T>): AsyncGenerator<T> {
+export async function* readAhead<T>(source: AsyncIterator<T>, depth = 1): AsyncGenerator<T> {
   const fetch = () => {
     const p = source.next();
     p.catch(() => {}); // reported when its turn comes
     return p;
   };
-  let next = fetch();
+  const queue = [fetch()];
   for (;;) {
-    const r = await next;
+    const r = await queue.shift()!;
     if (r.done) return;
-    next = fetch();
+    while (queue.length < Math.max(1, depth)) queue.push(fetch());
     yield r.value;
   }
 }
