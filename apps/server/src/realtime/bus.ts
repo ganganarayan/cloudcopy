@@ -17,6 +17,11 @@ export class ProgressBus {
     this.emitter.emit('event', event);
   }
 
+  /** How many are listening: in the app, the open browser windows. */
+  listeners(): number {
+    return this.emitter.listenerCount('event');
+  }
+
   subscribe(listener: (event: WsServerEvent) => void): () => void {
     this.emitter.on('event', listener);
     return () => this.emitter.off('event', listener);

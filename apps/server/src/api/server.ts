@@ -44,6 +44,8 @@ export interface AppContext {
   index: FileIndex;
   files: FilesService;
   wake: ServerWake;
+  /** Called on every request: the app is in use. */
+  onUse?: () => void;
 }
 
 declare module 'fastify' {
@@ -67,6 +69,7 @@ export async function buildServer(ctx: AppContext) {
   });
 
   app.decorate('ctx', ctx);
+  if (ctx.onUse) app.addHook('onRequest', async () => ctx.onUse?.());
 
   await app.register(swagger, {
     openapi: {

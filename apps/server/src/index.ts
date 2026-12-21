@@ -58,6 +58,9 @@ async function runTransferServer(server: NonNullable<typeof config.TRANSFER_SERV
   onShutdown(await startWorker(server, { config, db, log, events, bus, engine, settings }));
 }
 
+/** With no request and no open window for this long, the app stops listening for news. */
+const NEWS_IDLE_MS = 10 * 60_000;
+
 async function runApp(): Promise<void> {
   await runMigrations(db);
   await seedProviders(db);
@@ -108,15 +111,34 @@ async function runApp(): Promise<void> {
     }
   });
 
+  // News from the transfer servers is only needed while someone has the app open. Not
+  // listening otherwise lets the app sleep (Railway's serverless setting): the listening
+  // connection's pings would keep it awake. Everything also stays in the database.
+  let stopNews: (() => Promise<void>) | null = null;
+  let usedAt = Date.now();
+  const listenNews = () => {
+    usedAt = Date.now();
+    if (!remote || stopNews) return;
+    stopNews = listenSignals<NewsSignal>(config.DATABASE_URL, 'news', (n) => {
+      if (n.k === 'bus') bus.publish(n.event);
+      else if (n.k === 'live') engine.heard(n.server, n.jobs);
+      else events.deliver({ ...n.event, createdAt: new Date(n.event.createdAt) });
+    });
+  };
+  const idle = setInterval(() => {
+    if (!stopNews || bus.listeners() > 0 || Date.now() - usedAt < NEWS_IDLE_MS) return;
+    const stop = stopNews;
+    stopNews = null;
+    void stop().catch(() => {});
+  }, 60_000);
+  idle.unref();
   const wake = new ServerWake(config, db, log, !remote);
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake });
-  const stopListening = remote
-    ? listenSignals<NewsSignal>(config.DATABASE_URL, 'news', (n) => {
-        if (n.k === 'bus') bus.publish(n.event);
-        else if (n.k === 'live') engine.heard(n.server, n.jobs);
-        else events.deliver({ ...n.event, createdAt: new Date(n.event.createdAt) });
-      })
-    : async () => {};
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, onUse: listenNews });
+  listenNews();
+  const stopListening = async () => {
+    clearInterval(idle);
+    await stopNews?.();
+  };
   await engine.start();
   await app.listen({ host: config.HOST, port: config.PORT });
   files.start();
