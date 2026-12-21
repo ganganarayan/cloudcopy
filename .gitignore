@@ -28,3 +28,6 @@ Google Oauth.txt
 
 # Google OAuth client downloads hold a secret
 client_secret*.json
+
+# Google Cloud service account key for machine wake (never commit)
+gcp-wake-key.json
