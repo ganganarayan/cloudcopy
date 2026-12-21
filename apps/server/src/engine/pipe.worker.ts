@@ -47,9 +47,20 @@ export function counterBlock(nonce: Uint8Array, offset: number): Buffer {
   return iv;
 }
 
-/** Decrypt bytes that start at `offset` of the file (a multiple of 16). */
+const STEP = 1024 * 1024;
+
+/**
+ * Decrypt bytes that start at `offset` of the file (a multiple of 16), in place, a
+ * megabyte at a time, so no second copy of the chunk is ever held.
+ */
 export function decryptAt(key: Uint8Array, nonce: Uint8Array, offset: number, data: Uint8Array): Buffer {
-  return createDecipheriv('aes-128-ctr', key, counterBlock(nonce, offset)).update(data);
+  const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const d = createDecipheriv('aes-128-ctr', key, counterBlock(nonce, offset));
+  for (let at = 0; at < buf.length; at += STEP) {
+    const part = buf.subarray(at, Math.min(at + STEP, buf.length));
+    d.update(part).copy(part);
+  }
+  return buf;
 }
 
 class PipeError extends Error {

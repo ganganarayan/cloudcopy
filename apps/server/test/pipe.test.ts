@@ -77,7 +77,7 @@ describe('transfer worker', () => {
   it('decrypts like megajs at any offset that is a multiple of 16', () => {
     const { key, nonce } = megaKeyParts(fileKey);
     for (const at of [0, 16, 4096, 1024 * 1024, Math.floor((cipher.length - 32) / 16) * 16]) {
-      expect(decryptAt(key, nonce, at, cipher.subarray(at)).equals(plain.subarray(at))).toBe(true);
+      expect(decryptAt(key, nonce, at, Buffer.from(cipher.subarray(at))).equals(plain.subarray(at))).toBe(true);
     }
   });
 

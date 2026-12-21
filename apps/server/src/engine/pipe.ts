@@ -5,11 +5,13 @@ import { ProviderError, type ProviderErrorCode, type RawReply, type RawSource } 
 import type { PipeInit, PipeReply, PipeRequest } from './pipe.worker.js';
 
 /** Tuning of the worker path. Chunks are a multiple of 256 KiB, as Drive requires. */
+// Each file holds at most (ahead + 2) chunks: about 24 MB. Workers are threads of this
+// process, so 8 files must fit next to the main thread on a 2 GB machine.
 export const PIPE = {
-  chunkSize: 16 * 1024 * 1024,
-  ahead: 2,
-  partSize: 4 * 1024 * 1024,
-  connections: 8,
+  chunkSize: 8 * 1024 * 1024,
+  ahead: 1,
+  partSize: 2 * 1024 * 1024,
+  connections: 6,
   stallMs: 120_000,
 };
 
