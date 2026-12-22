@@ -222,7 +222,8 @@ export class Pipe {
       try {
         res = await fetch(`${this.init.url}/${from}-${from + length - 1}`, { signal: ac.signal });
       } catch (err) {
-        throw new PipeError('network', `Download connection failed: ${(err as Error).message}`);
+        const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+        throw new PipeError('network', `Download connection failed: ${(err as Error).message} ${cause?.code ?? cause?.message ?? ''}`.trim());
       }
       if (res.status === 509) {
         const left = Number(res.headers.get('x-mega-time-left') ?? 0);

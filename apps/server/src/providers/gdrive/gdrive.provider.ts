@@ -311,6 +311,43 @@ export class GDriveProvider implements CloudProvider {
     return { sessionUri: location };
   }
 
+  async uploadWhole(meta: UploadMeta, body: Buffer): Promise<CloudObject> {
+    const token = await this.token();
+    const boundary = `cloudcopy-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+    const head = Buffer.from(
+      `--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n` +
+        JSON.stringify({
+          name: meta.name,
+          parents: [meta.parentId],
+          ...(meta.modified ? { modifiedTime: meta.modified.toISOString() } : {}),
+        }) +
+        `\r\n--${boundary}\r\ncontent-type: ${meta.mime ?? 'application/octet-stream'}\r\n\r\n`,
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--`);
+    const res = await driveFetch(`${UPLOAD}/files?uploadType=multipart&supportsAllDrives=true&fields=${FIELDS}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': `multipart/related; boundary=${boundary}` },
+      body: Buffer.concat([head, body, tail]),
+    });
+    if (!res.ok) throw await driveError(res, 'upload');
+    return mapFile((await res.json()) as Record<string, unknown>);
+  }
+
+  async findByName(parentId: string, name: string): Promise<CloudObject[]> {
+    const safe = (v: string) => v.replace(/['\\]/g, '\\$&');
+    const params = new URLSearchParams({
+      q: `'${safe(parentId)}' in parents and name = '${safe(name)}' and mimeType != '${FOLDER_MIME}' and trashed = false`,
+      fields: `files(${FIELDS})`,
+      pageSize: '100',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+    });
+    const res = await this.api(`/files?${params}`);
+    if (!res.ok) throw await driveError(res, 'findByName');
+    const data = (await res.json()) as { files?: Record<string, unknown>[] };
+    return (data.files ?? []).map(mapFile);
+  }
+
   async uploadChunk(
     session: UploadSession,
     buf: Buffer,

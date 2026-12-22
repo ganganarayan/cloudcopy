@@ -22,6 +22,7 @@ import { planFolder, type PlannedFile } from './conflicts.js';
 import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
 import { PipeClient, pipeAvailable } from './pipe.js';
+import { QUICK, fetchWhole } from './quick.js';
 
 /** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
 interface Piece {
@@ -55,6 +56,11 @@ const HOLD_BASE_MS = 5_000;
 const HOLD_MAX_MS = 5 * 60_000;
 /** Another file moved data this recently: the connection is fine, the trouble is this file's. */
 const HEALTHY_WINDOW_MS = 60_000;
+/** A job or account read from the database is used again for this long. */
+const JOB_CACHE_MS = 5000;
+const ACCOUNT_CACHE_MS = 60_000;
+/** How often accounts whose daily window ended are reset. */
+const RESET_EVERY_MS = 30_000;
 
 export interface CreateJobInput {
   userId: string;
@@ -117,7 +123,16 @@ export class TransferEngine {
   private readonly registry: IProviderRegistry;
   private running = false;
   private poll: NodeJS.Timeout | null = null;
-  private active = new Map<string, { ac: AbortController; jobId: string }>();
+  private active = new Map<string, { ac: AbortController; jobId: string; small: boolean }>();
+  /** Files in the extra small-file places. */
+  private small = 0;
+  /** No small file was waiting: do not ask again before this time. */
+  private smallIdleUntil = 0;
+  private pumping = false;
+  private pumpAgain = false;
+  private resetCheckedAt = 0;
+  private readonly jobCache = new Map<string, { at: number; job: ReturnType<TransferEngine['getJob']> }>();
+  private readonly accountCache = new Map<string, { at: number; row: Promise<AccountRow> }>();
   private pausedJobs = new Set<string>();
   /** accountId -> last time we notified about its daily cap, to avoid spamming. */
   private capNotified = new Map<string, number>();
@@ -762,60 +777,102 @@ export class TransferEngine {
     }
   }
 
+  /** One look for work at a time; a look asked for meanwhile runs right after. */
   private async claimFiles(): Promise<void> {
+    if (this.pumping) {
+      this.pumpAgain = true;
+      return;
+    }
+    this.pumping = true;
+    try {
+      do {
+        this.pumpAgain = false;
+        await this.claimRound();
+      } while (this.pumpAgain && this.running);
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  private async claimRound(): Promise<void> {
     if (!this.running) return;
     // Reset any destination account whose 24h window has elapsed, so jobs that
     // were paused at the daily cap become claimable again automatically.
-    await this.db
-      .execute(
-        sql`UPDATE provider_accounts SET uploaded_24h = 0, uploaded_24h_reset_at = now() + interval '24 hours'
-            WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now() AND uploaded_24h > 0`,
-      )
-      .catch(() => undefined);
+    if (Date.now() - this.resetCheckedAt > RESET_EVERY_MS) {
+      this.resetCheckedAt = Date.now();
+      await this.db
+        .execute(
+          sql`UPDATE provider_accounts SET uploaded_24h = 0, uploaded_24h_reset_at = now() + interval '24 hours'
+              WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now() AND uploaded_24h > 0`,
+        )
+        .catch(() => undefined);
+    }
     this.limit.concurrency = this.config.engine.maxFiles; // can be changed in Settings
-    while (this.running && this.active.size < this.config.engine.maxFiles && Date.now() >= this.holdUntil) {
-      const file = await this.claimNextFile();
-      if (!file) break;
+    while (this.running && Date.now() >= this.holdUntil) {
+      // The places set in Settings take any file; the extra places only small ones,
+      // which need little memory and spend their time waiting on requests.
+      const big = this.config.engine.maxFiles - (this.active.size - this.small);
+      const small = Date.now() >= this.smallIdleUntil ? QUICK.laneFiles - this.small : 0;
+      let started = 0;
+      if (big > 0) started += this.startFiles(await this.claimNextFiles(Math.min(big, QUICK.claimBatch), null), false);
+      if (small > 0 && this.running) {
+        const got = this.startFiles(await this.claimNextFiles(Math.min(small, QUICK.claimBatch), QUICK.laneMaxBytes), true);
+        if (got === 0) this.smallIdleUntil = Date.now() + POLL_INTERVAL_MS * 5;
+        started += got;
+      }
+      if (started === 0) break;
+    }
+  }
+
+  private startFiles(files: ClaimedFile[], small: boolean): number {
+    for (const file of files) {
       const ac = new AbortController();
-      this.active.set(file.id, { ac, jobId: file.jobId });
+      this.active.set(file.id, { ac, jobId: file.jobId, small });
+      if (small) this.small++;
       if (!this.meters.has(file.jobId)) this.meters.set(file.jobId, { since: Date.now(), sent: [] });
-      void this.limit(() => this.transferFile(file, ac.signal))
+      const run = small ? this.transferFile(file, ac.signal) : this.limit(() => this.transferFile(file, ac.signal));
+      void run
         .catch((err) => this.log.error('engine', 'transferFile crashed', { err: (err as Error).message }, { jobFileId: file.id }))
         .finally(() => {
           this.active.delete(file.id);
+          if (small) this.small--;
           if (![...this.active.values()].some((e) => e.jobId === file.jobId)) {
+            void this.savePace(file.jobId); // takes what was measured before it is dropped
             this.meters.delete(file.jobId);
             this.pace.delete(file.jobId);
           }
           void this.pump();
         });
     }
+    return files.length;
   }
 
-  private async claimNextFile(): Promise<ClaimedFile | null> {
+  /** Up to `n` waiting files, at most `maxBytes` each when given. */
+  private async claimNextFiles(n: number, maxBytes: number | null): Promise<ClaimedFile[]> {
     const res = await this.db.execute(sql`
       UPDATE job_files SET
         state = 'downloading', claimed_by = ${this.workerId}, claim_heartbeat_at = now(),
         attempt = attempt + 1, started_at = COALESCE(started_at, now()), updated_at = now()
-      WHERE id = (
+      WHERE id IN (
         SELECT jf.id FROM job_files jf
         JOIN jobs j ON j.id = jf.job_id AND j.state = 'running'
           ${this.role.kind === 'server' ? sql`AND j.server = ${this.role.name}` : sql``}
         JOIN provider_accounts pa ON pa.id = j.dest_account_id
         WHERE jf.state = 'pending' AND jf.paused = false
+          ${maxBytes === null ? sql`` : sql`AND jf.size_bytes <= ${maxBytes}`}
           AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
                OR pa.uploaded_24h_reset_at IS NULL
                OR pa.uploaded_24h_reset_at <= now())
         ORDER BY j.created_at, jf.source_path
-        FOR UPDATE SKIP LOCKED
-        LIMIT 1
+        LIMIT ${n}
+        -- Only the file rows: locking the job and account rows too would make a claim
+        -- skip everything while a finished file is counted against the account.
+        FOR UPDATE OF jf SKIP LOCKED
       )
       RETURNING id, job_id, source_node_id, source_path, dest_parent_id, size_bytes,
                 chunk_size, committed_offset, attempt, dest_dirs, dest_name, replaces
     `);
-    const row = res.rows[0];
-    if (!row) return null;
-    return {
+    return res.rows.map((row) => ({
       id: String(row.id),
       jobId: String(row.job_id),
       sourceNodeId: String(row.source_node_id),
@@ -828,11 +885,11 @@ export class TransferEngine {
       destDirs: (row.dest_dirs as string[] | null) ?? [],
       destName: (row.dest_name as string | null) ?? null,
       replaces: (row.replaces as string[] | null) ?? [],
-    };
+    }));
   }
 
   private async transferFile(file: ClaimedFile, signal: AbortSignal): Promise<void> {
-    const job = await this.getJob(file.jobId);
+    const job = await this.cachedJob(file.jobId);
     if (!job || this.pausedJobs.has(file.jobId)) {
       await this.db.update(jobFiles).set({ state: 'pending', claimedBy: null }).where(eq(jobFiles.id, file.id));
       return;
@@ -841,7 +898,6 @@ export class TransferEngine {
     let progressed = false;
     let stream: Readable | undefined;
     let pipe: PipeClient | undefined;
-    await this.events.append('FileStarted', { fileId: file.id, path: file.sourcePath }, job.userId);
     try {
       const [source, dest] = await Promise.all([
         this.connectAccount(job.sourceAccountId),
@@ -853,6 +909,13 @@ export class TransferEngine {
         this.log.warn('engine', 'source metadata unavailable, original date not known', { err: err.message }, { jobFileId: file.id });
         return null;
       });
+
+      if (await this.canQuick(file, source, dest)) {
+        await this.quickFile(file, job, opts, source, dest, original, signal);
+        return;
+      }
+      // Only the log: the file does not wait for it. Small files leave just their end in it.
+      void this.events.append('FileStarted', { fileId: file.id, path: file.sourcePath }, job.userId).catch(() => undefined);
 
       const { session, committedOffset, doneFile } = await this.ensureSession(file, dest, job.destAccountId, original);
       if (doneFile) {
@@ -1010,8 +1073,127 @@ export class TransferEngine {
     } finally {
       stream?.destroy(); // also ends a chunk that was being read ahead
       pipe?.close();
-      await this.savePace(file.jobId);
+      const p = this.pace.get(file.jobId);
+      if (p && Date.now() - p.savedAt > PACE_SAVE_MS) await this.savePace(file.jobId);
     }
+  }
+
+  /** A small file that has nothing from an earlier try to resume takes the short way. */
+  private async canQuick(file: ClaimedFile, source: CloudProvider, dest: CloudProvider): Promise<boolean> {
+    if (file.sizeBytes <= 0 || file.sizeBytes > QUICK.maxBytes || file.committedOffset !== 0) return false;
+    if (!source.rawDownload || !dest.uploadWhole || !dest.findByName) return false;
+    if (file.attempt <= 1) return true;
+    // An earlier try may have left a resumable upload behind: that one goes on the usual way.
+    const open = await this.db
+      .select({ id: uploadSessions.id })
+      .from(uploadSessions)
+      .where(and(eq(uploadSessions.jobFileId, file.id), eq(uploadSessions.state, 'open')))
+      .limit(1);
+    return open.length === 0;
+  }
+
+  /**
+   * The short way: one download, one upload that carries name, folder and date, and one
+   * database write. A failure goes to the same handling as any other file.
+   */
+  private async quickFile(
+    file: ClaimedFile,
+    job: { id: string; userId: string; destAccountId: string },
+    opts: TransferOptions,
+    source: CloudProvider,
+    dest: CloudProvider,
+    original: CloudObject | null,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const pace = this.paceOf(file.jobId);
+    const { body, md5 } = await pace.down.run(
+      // Each try asks for a fresh address: an old one may have expired.
+      () => withRetry(async () => fetchWhole(await source.rawDownload!(file.sourceNodeId), file.sizeBytes, signal), { signal }),
+      (r) => r.body.length,
+    );
+
+    const name = file.destName ?? (original?.name || basename(file.sourcePath));
+    const rootId = file.destParentId ?? 'root';
+    // A send whose answer was lost may have arrived: before sending again, look.
+    let look = file.attempt > 1;
+    const send = async (): Promise<CloudObject> => {
+      const parentId = await this.folders.ensure(dest, job.destAccountId, rootId, file.destDirs);
+      if (look) {
+        const there = (await dest.findByName!(parentId, name)).find((f) => f.size === file.sizeBytes && f.checksum?.value === md5);
+        if (there) return there;
+      }
+      look = true;
+      return dest.uploadWhole!({ name, parentId, size: file.sizeBytes, modified: original?.modified }, body);
+    };
+    const done = await pace.up.run(
+      () =>
+        withRetry(send, { signal }).catch((err: unknown) => {
+          // The folder was removed while the job ran: look again and recreate it once.
+          if (!isMissing(err)) throw err;
+          this.folders.forget();
+          return withRetry(send, { signal }).catch((again: unknown) => {
+            if (!isMissing(again)) throw again;
+            throw new ProviderError('not_found', `Destination folder not found: ${again.message}`, { cause: again });
+          });
+        }),
+      () => file.sizeBytes,
+    );
+
+    if (done.checksum?.value && done.checksum.value !== md5) {
+      await this.discardDamaged(file, dest, done.id, signal);
+      return;
+    }
+    this.lastChunkAt = Date.now();
+    this.holdUntil = 0;
+    this.holds = 0;
+    this.meters.get(file.jobId)?.sent.push({ at: this.lastChunkAt, bytes: file.sizeBytes });
+    this.metrics.transferBytesTotal.inc({ provider: dest.id }, file.sizeBytes);
+
+    await this.keepModified(file, dest, done, original?.modified, signal);
+    await this.trashReplaced(file, dest, done.id, signal);
+    const usage = await this.finishQuick(file, job.destAccountId, done.id, md5);
+    this.outageWaits.delete(file.id);
+    this.bus.publish({ t: 'file.state', jobId: file.jobId, fileId: file.id, state: 'completed', attempt: file.attempt });
+    void this.events.append('FileCompleted', { fileId: file.id, path: file.sourcePath, verified: true }, job.userId).catch(() => undefined);
+    void this.maybeFinishJob(file.jobId, job.userId).catch((err: Error) =>
+      this.log.warn('engine', 'could not check whether the job is finished', { err: err.message }, { jobId: file.jobId }),
+    );
+    if (usage.capped) await this.notifyCap(job.id, job.userId, job.destAccountId, usage.resetAt);
+    await this.maybeDeleteSource(opts, source, file, job.userId, true);
+  }
+
+  /** Marks a short-way file done, adds it to its job, and counts it against the account, in one go. */
+  private async finishQuick(
+    file: ClaimedFile,
+    accountId: string,
+    destFileId: string,
+    md5: string,
+  ): Promise<{ capped: boolean; resetAt: Date | null }> {
+    const bytes = file.sizeBytes;
+    const res = await this.db.execute(sql`
+      WITH f AS (
+        UPDATE job_files SET state = 'completed', error = NULL, dest_file_id = ${destFileId}, aux_md5_hex = ${md5},
+          verified = true, claimed_by = NULL, committed_offset = ${bytes}::bigint, finished_at = now(), updated_at = now()
+        WHERE id = ${file.id}
+        RETURNING job_id, ${bytes}::bigint - ${file.committedOffset}::bigint AS moved
+      ), j AS (
+        UPDATE jobs SET completed_files = completed_files + 1,
+          transferred_bytes = GREATEST(0, transferred_bytes + (SELECT moved FROM f)), updated_at = now()
+        WHERE id IN (SELECT job_id FROM f)
+      )
+      UPDATE provider_accounts SET
+        uploaded_24h = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
+                            THEN ${bytes} ELSE uploaded_24h + ${bytes} END,
+        uploaded_24h_reset_at = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
+                            THEN now() + interval '24 hours' ELSE uploaded_24h_reset_at END
+      WHERE id = ${accountId}
+      RETURNING uploaded_24h AS uploaded, uploaded_24h_reset_at AS reset_at
+    `);
+    const row = res.rows[0];
+    if (!row) return { capped: false, resetAt: null };
+    const resetAt = row.reset_at ? new Date(row.reset_at as string) : null;
+    const capped = Number(row.uploaded) >= this.config.engine.destDailyCapBytes && resetAt !== null && resetAt.getTime() > Date.now();
+    return { capped, resetAt };
   }
 
   /**
@@ -1363,11 +1545,13 @@ export class TransferEngine {
   }
 
   private async maybeFinishJob(jobId: string, userId: string): Promise<void> {
+    // Runs after every file: one unfinished file is enough to know, no need to count them all.
     const remaining = await this.db
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ id: jobFiles.id })
       .from(jobFiles)
-      .where(and(eq(jobFiles.jobId, jobId), inArray(jobFiles.state, ['pending', 'downloading', 'uploading', 'verifying'])));
-    if ((remaining[0]?.n ?? 0) > 0) return;
+      .where(and(eq(jobFiles.jobId, jobId), inArray(jobFiles.state, ['pending', 'downloading', 'uploading', 'verifying'])))
+      .limit(1);
+    if (remaining.length > 0) return;
 
     const failed = await this.db
       .select({ n: sql<number>`count(*)::int` })
@@ -1388,14 +1572,34 @@ export class TransferEngine {
   // ── helpers ──────────────────────────────────────────────────────────────────
 
   private async connectAccount(accountId: string): Promise<CloudProvider> {
-    const rows = await this.db
-      .select({ id: providerAccounts.id, providerId: providerAccounts.providerId, authBlob: providerAccounts.authBlob })
-      .from(providerAccounts)
-      .where(eq(providerAccounts.id, accountId))
-      .limit(1);
-    const account = rows[0];
-    if (!account) throw new Error(`account ${accountId} not found`);
-    return this.registry.connect(account as AccountRow);
+    // The registry keeps the connection; the row is only read again now and then.
+    let hit = this.accountCache.get(accountId);
+    if (!hit || Date.now() - hit.at > ACCOUNT_CACHE_MS) {
+      const row = (async () => {
+        const rows = await this.db
+          .select({ id: providerAccounts.id, providerId: providerAccounts.providerId, authBlob: providerAccounts.authBlob })
+          .from(providerAccounts)
+          .where(eq(providerAccounts.id, accountId))
+          .limit(1);
+        if (!rows[0]) throw new Error(`account ${accountId} not found`);
+        return rows[0] as AccountRow;
+      })();
+      hit = { at: Date.now(), row };
+      this.accountCache.set(accountId, hit);
+      row.catch(() => this.accountCache.delete(accountId));
+    }
+    return this.registry.connect(await hit.row);
+  }
+
+  /** The job as read at most a few seconds ago: many files of one job start every second. */
+  private cachedJob(jobId: string): ReturnType<TransferEngine['getJob']> {
+    const hit = this.jobCache.get(jobId);
+    if (hit && Date.now() - hit.at < JOB_CACHE_MS) return hit.job;
+    const job = this.getJob(jobId);
+    this.jobCache.set(jobId, { at: Date.now(), job });
+    job.catch(() => this.jobCache.delete(jobId));
+    if (this.jobCache.size > 100) for (const [id, e] of this.jobCache) if (Date.now() - e.at > JOB_CACHE_MS) this.jobCache.delete(id);
+    return job;
   }
 
   private async getJob(jobId: string) {

@@ -127,6 +127,13 @@ export interface CloudProvider {
   /** Turn the reply to such a PUT into a chunk result, or throw the right error. */
   rawUploadResult?(reply: RawReply): Promise<ChunkResult>;
 
+  /**
+   * A small file in one request, together with its name, folder and date. Not resumable,
+   * and a request lost on the way may still have arrived: look with findByName before sending again.
+   */
+  uploadWhole?(meta: UploadMeta, body: Buffer): Promise<CloudObject>;
+  /** Files (not folders) with exactly this name in a folder. */
+  findByName?(parentId: string, name: string): Promise<CloudObject[]>;
   createUpload(meta: UploadMeta): Promise<UploadSession>;
   /** Upload one chunk. Sequential offsets unless capabilities.parallelUpload. */
   uploadChunk(session: UploadSession, buf: Buffer, offset: number, totalSize: number): Promise<ChunkResult>;
