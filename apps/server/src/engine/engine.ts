@@ -894,7 +894,9 @@ export class TransferEngine {
           )
           AND jf.state = 'pending' AND jf.paused = false
           ${sizeOk(sql`jf.size_bytes`)}
-        ORDER BY jf.source_path
+        -- Big places take the largest files first: that is where the bytes are, and
+        -- mid-size files mostly wait on per-file round trips. Others go in path order.
+        ORDER BY ${size.over !== undefined ? sql`jf.size_bytes DESC` : sql`jf.source_path`}
         LIMIT ${n}
         -- Only the file rows: locking the job and account rows too would make a claim
         -- skip everything while a finished file is counted against the account.
