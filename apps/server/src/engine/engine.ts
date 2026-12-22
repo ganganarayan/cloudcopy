@@ -855,15 +855,27 @@ export class TransferEngine {
         attempt = attempt + 1, started_at = COALESCE(started_at, now()), updated_at = now()
       WHERE id IN (
         SELECT jf.id FROM job_files jf
-        JOIN jobs j ON j.id = jf.job_id AND j.state = 'running'
-          ${this.role.kind === 'server' ? sql`AND j.server = ${this.role.name}` : sql``}
-        JOIN provider_accounts pa ON pa.id = j.dest_account_id
-        WHERE jf.state = 'pending' AND jf.paused = false
+        -- The oldest running job with a file to give; then its files in order, read
+        -- straight from idx_jf_claim instead of sorting every waiting file.
+        WHERE jf.job_id = (
+            SELECT j.id FROM jobs j
+            JOIN provider_accounts pa ON pa.id = j.dest_account_id
+            WHERE j.state = 'running'
+              ${this.role.kind === 'server' ? sql`AND j.server = ${this.role.name}` : sql``}
+              AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
+                   OR pa.uploaded_24h_reset_at IS NULL
+                   OR pa.uploaded_24h_reset_at <= now())
+              AND EXISTS (
+                SELECT 1 FROM job_files p
+                WHERE p.job_id = j.id AND p.state = 'pending' AND p.paused = false
+                  ${maxBytes === null ? sql`` : sql`AND p.size_bytes <= ${maxBytes}`}
+              )
+            ORDER BY j.created_at
+            LIMIT 1
+          )
+          AND jf.state = 'pending' AND jf.paused = false
           ${maxBytes === null ? sql`` : sql`AND jf.size_bytes <= ${maxBytes}`}
-          AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
-               OR pa.uploaded_24h_reset_at IS NULL
-               OR pa.uploaded_24h_reset_at <= now())
-        ORDER BY j.created_at, jf.source_path
+        ORDER BY jf.source_path
         LIMIT ${n}
         -- Only the file rows: locking the job and account rows too would make a claim
         -- skip everything while a finished file is counted against the account.

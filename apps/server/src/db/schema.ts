@@ -478,6 +478,10 @@ export const jobFiles = pgTable(
     index('idx_jf_active')
       .on(t.state)
       .where(sql`${t.state} IN ('pending','downloading','uploading','verifying')`),
+    // The next files to claim, in order, without sorting every waiting file each time.
+    index('idx_jf_claim')
+      .on(t.jobId, t.sourcePath)
+      .where(sql`${t.state} = 'pending' AND ${t.paused} = false`),
   ],
 );
 

@@ -14,7 +14,7 @@ export const QUICK = {
   /** Extra places for small files, besides the places set in Settings. At most 96 MB held. */
   laneFiles: 48,
   /** Files claimed from the database in one go. */
-  claimBatch: 16,
+  claimBatch: 24,
   /** No data for this long: the download is given up and tried again. */
   stallMs: 60_000,
 };

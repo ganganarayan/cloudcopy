@@ -1,0 +1,1 @@
+CREATE INDEX "idx_jf_claim" ON "job_files" USING btree ("job_id","source_path") WHERE "job_files"."state" = 'pending' AND "job_files"."paused" = false;
