@@ -22,6 +22,9 @@ const SILENT_SEC = 45;
 /** Google is not asked to start a machine more often than this. */
 const START_EVERY_MS = 60_000;
 
+/** How often the alarm looks for work that may go on again. */
+const ALARM_EVERY_MS = 2 * 60_000;
+
 const key = (kind: TransferServer) => `server.wake:${kind}`;
 
 interface Saved extends Machine {
@@ -42,6 +45,7 @@ export interface WakeView extends Machine {
  */
 export class ServerWake {
   private readonly secretKey: Buffer;
+  private readonly capBytes: () => number;
   private readonly watching = new Map<TransferServer, number>();
   private readonly askedAt = new Map<TransferServer, number>();
 
@@ -53,6 +57,37 @@ export class ServerWake {
     private readonly local = false,
   ) {
     this.secretKey = Buffer.from(config.CREDENTIALS_KEY, 'base64');
+    this.capBytes = () => config.engine.destDailyCapBytes; // Settings can change it
+  }
+
+  /**
+   * Turn on a sleeping server whose work can go on again: above all one that went to sleep
+   * at the destination's daily limit, once that window has reset. At most once per
+   * ALARM_EVERY_MS however often it is called.
+   */
+  async tick(): Promise<void> {
+    if (this.local || Date.now() - this.tickedAt < ALARM_EVERY_MS) return;
+    this.tickedAt = Date.now();
+    for (const kind of WAKEABLE) {
+      try {
+        if (await this.saved(kind)) await this.check(kind);
+      } catch (err) {
+        this.log.warn('system', 'transfer server not woken', { server: kind, err: (err as Error).message });
+      }
+    }
+  }
+  private tickedAt = 0;
+
+  /**
+   * tick() every few minutes, for the transfer servers: the always-on Oracle machine wakes
+   * the Google one. Not in the app, where a timer would keep Railway from letting it sleep:
+   * the app ticks when it is used. Returns a function that stops it.
+   */
+  alarm(): () => void {
+    if (this.local) return () => {};
+    const timer = setInterval(() => void this.tick(), ALARM_EVERY_MS);
+    timer.unref();
+    return () => clearInterval(timer);
   }
 
   private async saved(kind: TransferServer): Promise<Saved | null> {
@@ -136,10 +171,16 @@ export class ServerWake {
   }
 
   private async check(kind: TransferServer): Promise<void> {
-    const [work] = await this.db
-      .select({ n: sql<number>`count(*)::int` })
-      .from(jobs)
-      .where(and(eq(jobs.server, kind), inArray(jobs.state, [...ACTIVE_JOB_STATES])));
+    // Work that can go on now. A running transfer whose destination reached its daily
+    // limit waits for the window to reset: no reason to turn a machine on for it before.
+    const res = await this.db.execute(sql`
+      SELECT count(*)::int AS n FROM jobs j
+      LEFT JOIN provider_accounts pa ON pa.id = j.dest_account_id
+      WHERE j.server = ${kind} AND j.state IN ${sql.raw(`(${ACTIVE_JOB_STATES.map((x) => `'${x}'`).join(', ')})`)}
+        AND NOT (j.state = 'running' AND COALESCE(pa.uploaded_24h, 0) >= ${this.capBytes()}
+                 AND pa.uploaded_24h_reset_at > now())
+    `);
+    const work = { n: Number(res.rows[0]?.n ?? 0) };
     if (!work?.n) {
       this.watching.delete(kind); // nothing to carry: the next nudge starts watching again
       return;

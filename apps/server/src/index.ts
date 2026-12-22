@@ -55,7 +55,13 @@ async function runTransferServer(server: NonNullable<typeof config.TRANSFER_SERV
   const events = new EventService(db);
   const bus = new ProgressBus();
   const engine = new TransferEngine(config, db, log, events, bus, createMetrics(), new ProviderRegistry(config), { kind: 'server', name: server });
-  onShutdown(await startWorker(server, { config, db, log, events, bus, engine, settings }));
+  // Wakes the Google machine when its work can go on again (this one may be Oracle, always on).
+  const stopAlarm = new ServerWake(config, db, log).alarm();
+  const stopWorker = await startWorker(server, { config, db, log, events, bus, engine, settings });
+  onShutdown(async () => {
+    stopAlarm();
+    await stopWorker();
+  });
 }
 
 /** With no request and no open window for this long, the app stops listening for news. */
@@ -114,10 +120,12 @@ async function runApp(): Promise<void> {
   // News from the transfer servers is only needed while someone has the app open. Not
   // listening otherwise lets the app sleep (Railway's serverless setting): the listening
   // connection's pings would keep it awake. Everything also stays in the database.
+  const wake = new ServerWake(config, db, log, !remote);
   let stopNews: (() => Promise<void>) | null = null;
   let usedAt = Date.now();
   const listenNews = () => {
     usedAt = Date.now();
+    void wake.tick(); // someone is here: wake a server whose work can go on
     if (!remote || stopNews) return;
     stopNews = listenSignals<NewsSignal>(config.DATABASE_URL, 'news', (n) => {
       if (n.k === 'bus') bus.publish(n.event);
@@ -132,7 +140,6 @@ async function runApp(): Promise<void> {
     void stop().catch(() => {});
   }, 60_000);
   idle.unref();
-  const wake = new ServerWake(config, db, log, !remote);
   const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, onUse: listenNews });
   listenNews();
   const stopListening = async () => {
