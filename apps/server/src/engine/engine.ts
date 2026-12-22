@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { and, eq, inArray, isNull, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import pLimit from 'p-limit';
 import { ProviderError, type ChunkResult, type CloudObject, type CloudProvider, type UploadSession } from '@cloudcopy/provider-sdk';
 import type { JobMode, JobState } from '@cloudcopy/shared';
@@ -128,6 +128,8 @@ export class TransferEngine {
   private small = 0;
   /** No small file was waiting: do not ask again before this time. */
   private smallIdleUntil = 0;
+  /** Until when the big places stop asking for big files first (none were waiting). */
+  private bigIdleUntil = 0;
   private pumping = false;
   private pumpAgain = false;
   private resetCheckedAt = 0;
@@ -814,9 +816,20 @@ export class TransferEngine {
       const big = this.config.engine.maxFiles - (this.active.size - this.small);
       const small = Date.now() >= this.smallIdleUntil ? QUICK.laneFiles - this.small : 0;
       let started = 0;
-      if (big > 0) started += this.startFiles(await this.claimNextFiles(Math.min(big, QUICK.claimBatch), null), false);
+      if (big > 0) {
+        // The places set in Settings go to big files first: they carry the bytes, and
+        // left to path order they spent their time on small files the extra places
+        // already cover. With no big file waiting they take any file.
+        let got = 0;
+        if (Date.now() >= this.bigIdleUntil) {
+          got = this.startFiles(await this.claimNextFiles(Math.min(big, QUICK.claimBatch), { over: QUICK.laneMaxBytes }), false);
+          if (got === 0) this.bigIdleUntil = Date.now() + POLL_INTERVAL_MS * 5;
+        }
+        if (got === 0) got = this.startFiles(await this.claimNextFiles(Math.min(big, QUICK.claimBatch), {}), false);
+        started += got;
+      }
       if (small > 0 && this.running) {
-        const got = this.startFiles(await this.claimNextFiles(Math.min(small, QUICK.claimBatch), QUICK.laneMaxBytes), true);
+        const got = this.startFiles(await this.claimNextFiles(Math.min(small, QUICK.claimBatch), { atMost: QUICK.laneMaxBytes }), true);
         if (got === 0) this.smallIdleUntil = Date.now() + POLL_INTERVAL_MS * 5;
         started += got;
       }
@@ -847,8 +860,14 @@ export class TransferEngine {
     return files.length;
   }
 
-  /** Up to `n` waiting files, at most `maxBytes` each when given. */
-  private async claimNextFiles(n: number, maxBytes: number | null): Promise<ClaimedFile[]> {
+  /** Up to `n` waiting files: at most `atMost` bytes each, or over `over` bytes, when given. */
+  private async claimNextFiles(n: number, size: { atMost?: number; over?: number }): Promise<ClaimedFile[]> {
+    const sizeOk = (col: SQL) =>
+      size.atMost !== undefined
+        ? sql`AND ${col} <= ${size.atMost}`
+        : size.over !== undefined
+          ? sql`AND ${col} > ${size.over}`
+          : sql``;
     const res = await this.db.execute(sql`
       UPDATE job_files SET
         state = 'downloading', claimed_by = ${this.workerId}, claim_heartbeat_at = now(),
@@ -868,13 +887,13 @@ export class TransferEngine {
               AND EXISTS (
                 SELECT 1 FROM job_files p
                 WHERE p.job_id = j.id AND p.state = 'pending' AND p.paused = false
-                  ${maxBytes === null ? sql`` : sql`AND p.size_bytes <= ${maxBytes}`}
+                  ${sizeOk(sql`p.size_bytes`)}
               )
             ORDER BY j.created_at
             LIMIT 1
           )
           AND jf.state = 'pending' AND jf.paused = false
-          ${maxBytes === null ? sql`` : sql`AND jf.size_bytes <= ${maxBytes}`}
+          ${sizeOk(sql`jf.size_bytes`)}
         ORDER BY jf.source_path
         LIMIT ${n}
         -- Only the file rows: locking the job and account rows too would make a claim
