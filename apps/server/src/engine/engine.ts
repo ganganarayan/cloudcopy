@@ -61,6 +61,17 @@ const JOB_CACHE_MS = 5000;
 const ACCOUNT_CACHE_MS = 60_000;
 /** How often accounts whose daily window ended are reset. */
 const RESET_EVERY_MS = 30_000;
+/**
+ * Drive refusing uploads this often, over at least this long, with nothing getting through
+ * in between, means the account reached Google's own daily upload limit (750 GB in any 24
+ * hours, counted by Google), not a passing rate limit.
+ */
+const LIMIT_HITS = 5;
+const LIMIT_SPAN_MS = 3 * 60_000;
+/** Google does not say when its window frees up: try the account again after this long. */
+const LIMIT_RETRY_MS = 60 * 60_000;
+/** Marks an account as at its limit for every check (the app's, the sleep check's), whatever the cap in Settings. */
+const LIMIT_FULL_BYTES = 750_000_000_000;
 
 export interface CreateJobInput {
   userId: string;
@@ -147,6 +158,8 @@ export class TransferEngine {
   private lastChunkAt = 0;
   private pumpFailing = false;
   private readonly outageWaits = new Map<string, number>();
+  /** destination account -> Drive's upload refusals since anything last got through to it. */
+  private readonly limitHits = new Map<string, { first: number; n: number }>();
   /** jobId -> bytes sent lately, for the live speed. */
   private readonly meters = new Map<string, { since: number; sent: { at: number; bytes: number }[] }>();
   /** jobId -> time spent downloading and uploading, not yet saved. */
@@ -1029,12 +1042,14 @@ export class TransferEngine {
           destFile = result.file;
           destFileId = result.file.id;
           destMd5 = result.file.checksum?.value;
+          this.limitHits.delete(job.destAccountId);
           await this.addAccountUsage(job.destAccountId, chunk.length);
         } else {
           // Count this chunk against the destination account's daily cap. If the
           // account just crossed the cap, stop here and requeue: the file keeps
           // its checkpoint and resumes automatically once the 24h window resets.
           // Both go to the database at once: it is on another machine.
+          this.limitHits.delete(job.destAccountId);
           const [, usage] = await Promise.all([
             this.checkpoint(file.id, session.sessionUri, offset),
             this.addAccountUsage(job.destAccountId, chunk.length),
@@ -1102,6 +1117,7 @@ export class TransferEngine {
         }
         return;
       }
+      if (await this.hitUploadLimit(file, job, err)) return;
       await this.handleFileError(file, job.userId, err, progressed);
     } finally {
       stream?.destroy(); // also ends a chunk that was being read ahead
@@ -1179,6 +1195,7 @@ export class TransferEngine {
     this.lastChunkAt = Date.now();
     this.holdUntil = 0;
     this.holds = 0;
+    this.limitHits.delete(job.destAccountId);
     this.meters.get(file.jobId)?.sent.push({ at: this.lastChunkAt, bytes: file.sizeBytes });
     this.metrics.transferBytesTotal.inc({ provider: dest.id }, file.sizeBytes);
 
@@ -1254,6 +1271,51 @@ export class TransferEngine {
     const resetAt = row.reset_at ? new Date(row.reset_at as string) : null;
     const capped = uploaded >= cap && resetAt !== null && resetAt.getTime() > Date.now();
     return { capped, resetAt };
+  }
+
+  /**
+   * Drive refused an upload because of the account's limit. The file goes back in line without
+   * using up an attempt: it is not the file's fault. Refused again and again, the account is
+   * marked as at its daily limit: its transfers wait (on screen with the time they try again),
+   * the Google machine may sleep, and the Oracle machine wakes it when that time comes. If
+   * Google still refuses then, the account waits another LIMIT_RETRY_MS.
+   */
+  private async hitUploadLimit(
+    file: ClaimedFile,
+    job: { id: string; userId: string; destAccountId: string },
+    err: unknown,
+  ): Promise<boolean> {
+    if (!isUploadLimit(err)) return false;
+    const now = Date.now();
+    const hits = this.limitHits.get(job.destAccountId) ?? { first: now, n: 0 };
+    hits.n++;
+    this.limitHits.set(job.destAccountId, hits);
+    await this.db
+      .update(jobFiles)
+      .set({ state: 'pending', claimedBy: null, error: (err as Error).message, attempt: Math.max(0, file.attempt - 1), updatedAt: new Date() })
+      .where(eq(jobFiles.id, file.id));
+    if (hits.n < LIMIT_HITS || now - hits.first < LIMIT_SPAN_MS) {
+      // A short pause before the next file: the refusal may pass in a moment.
+      if (now >= this.holdUntil) this.holdUntil = now + Math.min(HOLD_MAX_MS, HOLD_BASE_MS * 2 ** Math.min(hits.n, 6));
+      return true;
+    }
+    this.limitHits.delete(job.destAccountId);
+    const res = await this.db.execute(sql`
+      UPDATE provider_accounts SET
+        uploaded_24h = GREATEST(uploaded_24h, ${LIMIT_FULL_BYTES}::bigint),
+        uploaded_24h_reset_at = now() + make_interval(secs => ${LIMIT_RETRY_MS / 1000})
+      WHERE id = ${job.destAccountId}
+      RETURNING uploaded_24h_reset_at AS reset_at
+    `);
+    const resetAt = res.rows[0]?.reset_at ? new Date(res.rows[0].reset_at as string) : null;
+    this.log.warn(
+      'engine',
+      'Google refuses uploads to this account (its daily upload limit), waiting before trying again',
+      { triesAgainAt: resetAt?.toISOString(), err: (err as Error).message.slice(0, 200) },
+      { jobId: job.id },
+    );
+    await this.notifyCap(job.id, job.userId, job.destAccountId, resetAt);
+    return true;
   }
 
   /** Notify (at most twice an hour per account) that uploads paused at the daily cap. */
@@ -1658,6 +1720,15 @@ export class TransferEngine {
 /** Drive's adapter reports every 404 as session_expired, also for a missing folder. */
 function isMissing(err: unknown): err is ProviderError {
   return err instanceof ProviderError && (err.code === 'not_found' || err.code === 'session_expired');
+}
+
+/** Drive turned an upload away because the account may upload no more for now. */
+function isUploadLimit(err: unknown): boolean {
+  if (!(err instanceof ProviderError) || (err.code !== 'rate_limited' && err.code !== 'quota_exceeded')) return false;
+  return (
+    /^Drive (createUpload|upload|uploadChunk|probeUpload) failed/.test(err.message) &&
+    /userRateLimitExceeded|uploadLimitExceeded|dailyLimitExceeded/i.test(err.message)
+  );
 }
 
 interface ClaimedFile {

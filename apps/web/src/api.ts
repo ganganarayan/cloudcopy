@@ -41,6 +41,8 @@ export interface Job {
   skippedFiles: number;
   /** Files that already exist and wait for the user's choice. */
   conflicts: number;
+  /** The destination reached its daily upload limit: its files wait until this time (ISO). */
+  limitUntil?: string | null;
   /** Average bytes per second of each direction while it was busy. Null for older transfers. */
   downloadBps: number | null;
   uploadBps: number | null;

@@ -178,6 +178,7 @@ function stateText(j: Job, someoneRuns: boolean): [string, string] {
   if (j.state !== 'running') return ['Listing files', 'bg-slate-700 text-slate-200'];
   if (j.activeFiles > 0) return ['Running', 'bg-sky-900 text-sky-200'];
   if (j.conflicts > 0 && j.completedFiles + j.failedFiles + j.conflicts >= j.totalFiles) return ['Needs your choice', 'bg-amber-900 text-amber-200'];
+  if (j.limitUntil) return ['Daily limit', 'bg-amber-900 text-amber-200'];
   return [someoneRuns ? 'Waiting in line' : 'Waiting', 'bg-slate-700 text-slate-200'];
 }
 
@@ -194,7 +195,9 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
     ['Average download', average(j.downloadBps)],
     ['Average upload', average(j.uploadBps)],
     ['Transferred', `${formatBytes(j.transferredBytes)} of ${formatBytes(j.totalBytes)}`, allUnits(j.transferredBytes)],
-    ['Time left', j.speedBps > 0 ? formatDuration(left / j.speedBps) : '-', `${formatDuration(took(j))} so far`],
+    j.limitUntil && j.activeFiles === 0
+      ? ['Tries again at', formatIST(j.limitUntil), `${formatDuration(took(j))} so far`]
+      : ['Time left', j.speedBps > 0 ? formatDuration(left / j.speedBps) : '-', `${formatDuration(took(j))} so far`],
     ['Started', j.startedAt ? formatIST(j.startedAt) : 'Not yet'],
   ];
   return (
@@ -233,6 +236,12 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
           </div>
         ))}
       </dl>
+      {j.limitUntil && j.activeFiles === 0 && (
+        <p className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm">
+          This Google Drive account has reached Google's daily upload limit (750 GB in any 24 hours). This transfer
+          waits and tries again at {formatIST(j.limitUntil)} by itself; nothing is lost and you need not do anything.
+        </p>
+      )}
       {j.conflicts > 0 && (
         <div className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm flex flex-wrap items-center gap-2">
           <span className="flex-1 min-w-60">

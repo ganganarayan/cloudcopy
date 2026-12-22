@@ -78,8 +78,36 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       .where(and(inArray(jobFiles.jobId, rows.map((j) => j.id)), eq(jobFiles.conflict, true), eq(jobFiles.state, 'pending')))
       .groupBy(jobFiles.jobId);
     const conflicts = new Map(waiting.map((w) => [w.jobId, w.n]));
-    return { jobs: rows.map((j) => ({ ...jobSummary(j), ...ctx.engine.live(j.id), conflicts: conflicts.get(j.id) ?? 0 })) };
+    const limits = await limitedUntil(rows.map((j) => j.destAccountId));
+    return {
+      jobs: rows.map((j) => ({
+        ...jobSummary(j),
+        ...ctx.engine.live(j.id),
+        conflicts: conflicts.get(j.id) ?? 0,
+        limitUntil: limits.get(j.destAccountId) ?? null,
+      })),
+    };
   });
+
+  /**
+   * Destination accounts at their daily upload limit (the app's count, or Google refusing
+   * uploads), with the time their transfers try again.
+   */
+  async function limitedUntil(accountIds: string[]): Promise<Map<string, string>> {
+    const ids = [...new Set(accountIds)];
+    if (ids.length === 0) return new Map();
+    const rows = await ctx.db
+      .select({ id: providerAccounts.id, at: providerAccounts.uploaded24hResetAt })
+      .from(providerAccounts)
+      .where(
+        and(
+          inArray(providerAccounts.id, ids),
+          sql`${providerAccounts.uploaded24h} >= ${ctx.config.engine.destDailyCapBytes}`,
+          sql`${providerAccounts.uploaded24hResetAt} > now()`,
+        ),
+      );
+    return new Map(rows.filter((r) => r.at).map((r) => [r.id, r.at!.toISOString()]));
+  }
 
   app.get('/jobs/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
