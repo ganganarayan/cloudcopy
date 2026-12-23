@@ -30,7 +30,9 @@ export function TransferPanel({ accounts, index, onIndex, options, onOptions, on
   const [from, setFrom] = useState<Side>('left');
   const [drag, setDrag] = useState<{ side: Side; items: Selected[] } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [found, setFound] = useState<{ source: Side; items: Selected[]; target: Target; reports: DuplicateReport[] } | null>(null);
+  const [found, setFound] = useState<{ source: Side; items: Selected[]; target: Target; reports: DuplicateReport[]; label?: string } | null>(null);
+  /** Copy what is inside the ticked folders, so the target matches them, instead of the folders themselves. */
+  const [inside, setInside] = useState(false);
 
   const choices = (s: Side) => accounts.filter((a) => a.providerId === PROVIDER[s]);
   const account = (s: Side) => accounts.find((a) => a.id === accountId[s]);
@@ -53,21 +55,55 @@ export function TransferPanel({ accounts, index, onIndex, options, onOptions, on
   const moving = canMove(from) && options.operation === 'move';
 
   /** Looks for duplicates in the lists of both accounts, and asks what to do with them before anything is copied. */
-  const check = async (source: Side, items: Selected[], target: Target | null) => {
+  const check = async (source: Side, picked: Selected[], target: Target | null, unpack = false) => {
     const src = account(source);
     const dst = account(other(source));
-    if (!src || !dst || !target || items.length === 0 || busy) return;
+    if (!src || !dst || !target || picked.length === 0 || busy) return;
     setBusy(true);
+    let items = picked;
+    let label: string | undefined;
+    if (unpack && picked.some((i) => i.isFolder)) {
+      try {
+        items = (await Promise.all(picked.map((i) => (i.isFolder ? unpackFolder(src.id, i) : [i])))).flat();
+      } catch (e) {
+        setBusy(false);
+        onError((e as Error).message);
+        return;
+      }
+      if (items.length === 0) {
+        setBusy(false);
+        onError('The ticked folders are empty.');
+        return;
+      }
+      const first = picked[0]!;
+      label = `What is inside ${first.name}${picked.length > 1 ? ` and ${picked.length - 1} more` : ''}`;
+    }
     // Without a list the transfer still looks in the destination folder itself.
     const reports = await api
       .checkDuplicates({ sourceAccountId: src.id, destAccountId: dst.id, ids: items.map((i) => i.nodeId), destFolderId: target.id })
       .catch(() => null);
     setBusy(false);
-    if (reports && reports.length > 0) setFound({ source, items, target, reports });
-    else await start(source, items, target, options);
+    if (reports && reports.length > 0) setFound({ source, items, target, reports, label });
+    else await start(source, items, target, options, label);
   };
 
-  const start = async (source: Side, items: Selected[], target: Target, options: TransferOptions) => {
+  /** The folders and files right inside a folder, as if each had been ticked. */
+  const unpackFolder = async (accountId: string, f: Selected): Promise<Selected[]> => {
+    const { folders, files } = await api.browse(accountId, f.nodeId);
+    return [...folders, ...files]
+      .filter((e) => !e.unavailable)
+      .map((e) => ({
+        nodeId: e.id,
+        name: e.name,
+        path: `${f.path}/${e.name}`,
+        isFolder: e.isFolder,
+        size: e.size,
+        files: e.files,
+        ancestors: [...f.ancestors, f.nodeId],
+      }));
+  };
+
+  const start = async (source: Side, items: Selected[], target: Target, options: TransferOptions, label?: string) => {
     const src = account(source);
     const dst = account(other(source));
     if (!src || !dst) return;
@@ -84,7 +120,7 @@ export function TransferPanel({ accounts, index, onIndex, options, onOptions, on
     try {
       const more = items.length > 1 ? ` and ${items.length - 1} more` : '';
       await api.createJob({
-        name: `${items[0]!.name}${more}`,
+        name: label ?? `${items[0]!.name}${more}`,
         sourceAccountId: src.id,
         destAccountId: dst.id,
         sourceSelection: items.map(({ nodeId, path, isFolder }) => ({ nodeId, path, isFolder })),
@@ -196,7 +232,7 @@ export function TransferPanel({ accounts, index, onIndex, options, onOptions, on
               moving ? 'bg-orange-600 hover:bg-orange-500' : 'bg-sky-600 hover:bg-sky-500'
             }`}
             disabled={chosen.length === 0 || !account(to) || !target || busy}
-            onClick={() => void check(from, chosen, target)}
+            onClick={() => void check(from, chosen, target, inside)}
           >
             {busy ? 'Checking…' : moving ? 'Move' : 'Transfer'}
           </button>
@@ -225,6 +261,15 @@ export function TransferPanel({ accounts, index, onIndex, options, onOptions, on
           </>
         )}
       </p>
+      {chosen.some((i) => i.isFolder) && (
+        <label className="mt-2 flex items-start gap-2 text-sm text-slate-300">
+          <input type="checkbox" className="mt-1" checked={inside} onChange={(e) => setInside(e.target.checked)} />
+          <span>
+            Copy what is inside the ticked {chosen.filter((i) => i.isFolder).length === 1 ? 'folder' : 'folders'}, not the folder itself, so{' '}
+            {target?.path ?? 'the target'} ends up matching it. Files that are there already follow the choice below.
+          </span>
+        </label>
+      )}
 
       {found && (
         <DuplicateDialog
@@ -237,7 +282,7 @@ export function TransferPanel({ accounts, index, onIndex, options, onOptions, on
             const twice = new Set(found.reports.map((r) => r.id));
             const items = leaveOut ? found.items.filter((i) => !twice.has(i.nodeId)) : found.items;
             setFound(null);
-            void start(found.source, items, found.target, { ...options, conflictPolicy });
+            void start(found.source, items, found.target, { ...options, conflictPolicy }, found.label);
           }}
         />
       )}
