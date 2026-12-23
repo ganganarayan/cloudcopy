@@ -363,4 +363,13 @@ describe('duplicates before a transfer', () => {
     expect(found[1]!.elsewhere).toMatchObject([{ path: 'Else/doc.pdf', same: 1 }]);
     expect((await files.findDuplicates(a, b, [photos], 'root'))![0]).toMatchObject({ there: null, elsewhere: [{ path: 'Target/Photos' }] });
   });
+
+  it('leaves out a folder elsewhere that only shares the name', async () => {
+    const mine = mega.add('top', 'Mega');
+    mega.add(mine, 'video.mp4', 5);
+    drive.add(drive.add(drive.add('top', 'Downloads'), 'Mega'), 'readme.txt', 7);
+    const target = drive.add('top', 'Backup');
+    await index.start();
+    expect(await files.findDuplicates(a, b, [mine], target)).toEqual([]);
+  });
 });

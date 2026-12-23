@@ -198,20 +198,27 @@ export class FilesService {
       if (!item) continue;
       // Names match exactly in the transfer too.
       const here = there.find((n) => n.name === item.name && n.isFolder === item.isFolder);
-      const others = (await this.index.namesakes(destId, item, 6)).filter((n) => n.id !== here?.id).slice(0, 3);
-      if (!here && others.length === 0) continue;
+      const namesakes = (await this.index.namesakes(destId, item, 6)).filter((n) => n.id !== here?.id);
+      if (!here && namesakes.length === 0) continue;
       const files = item.isFolder ? await this.index.filesBelow(sourceId, item.id) : null;
       const against = async (n: IndexedNode) =>
         files ? compare(files, await this.index.filesBelow(destId, n.id)) : compare([{ path: '', ...item }], [{ path: '', ...n }]);
+      // A folder elsewhere that shares no file is only a folder with the same name, not a copy.
+      const elsewhere = (
+        await Promise.all(
+          namesakes.map(async (n) => ({ path: await this.index.pathOf(destId, n.id), files: n.files, size: n.size, ...(await against(n)) })),
+        )
+      )
+        .filter((e) => !item.isFolder || e.same + e.different > 0)
+        .slice(0, 3);
+      if (!here && elsewhere.length === 0) continue;
       out.push({
         id: item.id,
         name: item.name,
         isFolder: item.isFolder,
         files: item.files,
         there: here ? await against(here) : null,
-        elsewhere: await Promise.all(
-          others.map(async (n) => ({ path: await this.index.pathOf(destId, n.id), files: n.files, size: n.size, ...(await against(n)) })),
-        ),
+        elsewhere,
       });
     }
     return out;
