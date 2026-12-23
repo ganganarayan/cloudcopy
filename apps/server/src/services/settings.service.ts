@@ -19,6 +19,9 @@ interface SavedGoogle {
   /** AES-256-GCM sealed, base64. */
   secret: string;
 }
+/** The most Cloud Copy uploads into one Google account in 24 hours: 10 GB under Google's 750. */
+export const MAX_DAILY_CAP_GB = 740;
+
 export interface EngineLimits {
   maxFiles: number;
   dailyCapGb: number;
@@ -161,7 +164,8 @@ export class SettingsService {
 
   private applyLimits(l: EngineLimits): void {
     this.config.engine.maxFiles = Math.min(l.maxFiles, this.maxFilesHere()); // a small server does fewer
-    this.config.engine.destDailyCapBytes = Math.round(l.dailyCapGb * 1e9);
+    // Never above 740 GB: Google's 750 leaves 10 GB for the owner's own uploads into the same account.
+    this.config.engine.destDailyCapBytes = Math.round(Math.min(l.dailyCapGb, MAX_DAILY_CAP_GB) * 1e9);
   }
 
   private async put(key: string, value: unknown, updatedBy: string): Promise<void> {

@@ -522,9 +522,9 @@ function LimitsSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
           </Labelled>
           <Labelled
             label="Daily upload limit per Drive (GB)"
-            hint="Google stops uploads at 750 GB a day. Transfers pause at your limit and go on by themselves."
+            hint="Google stops all uploads into an account past 750 GB in 24 hours, also your own. Cloud Copy counts the last 24 hours and stays at most 740 GB, leaving room for yours. Transfers wait at your limit and go on by themselves."
           >
-            <input className={input} type="number" required min={1} max={750} step="any" value={cap} onChange={(e) => setCap(e.target.value)} />
+            <input className={input} type="number" required min={1} max={740} step="any" value={cap} onChange={(e) => setCap(e.target.value)} />
           </Labelled>
         </div>
         <button className={save}>Save limits</button>

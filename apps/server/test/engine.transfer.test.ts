@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { createDb, type DbHandle } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { seedProviders } from '../src/db/seed.js';
-import { jobFiles, jobs, providerAccounts, uploadSessions, users } from '../src/db/schema.js';
+import { jobFiles, jobs, providerAccounts, uploadSessions, uploadUsage, users } from '../src/db/schema.js';
 import { LogService } from '../src/services/log.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
@@ -444,7 +444,7 @@ describe('transfer engine (fake providers)', () => {
     }
   });
 
-  it('pauses at the destination daily cap and resumes after the window resets', async () => {
+  it('starts no file past the daily cap, counted over a rolling 24 hours, and goes on as old uploads drop out', async () => {
     const source = new FakeSourceProvider();
     const dest = new FakeDestProvider();
     const size = 300_000;
@@ -467,11 +467,12 @@ describe('transfer engine (fake providers)', () => {
       registry,
     );
 
-    // Pre-load the destination account just under the cap so the first chunk crosses it.
-    await handle.db
-      .update(providerAccounts)
-      .set({ uploaded24h: 400_000, uploaded24hResetAt: new Date(Date.now() + 24 * 3600 * 1000) })
-      .where(eq(providerAccounts.id, destAccountId));
+    // 400 KB went in an hour ago: a file of 300 KB would pass the 500 KB cap, so it waits.
+    await handle.db.delete(uploadUsage);
+    const [earlier] = await handle.db
+      .insert(uploadUsage)
+      .values({ accountId: destAccountId, bytes: 400_000, at: new Date(Date.now() - 3600_000) })
+      .returning({ id: uploadUsage.id });
 
     await engine.start();
     try {
@@ -483,17 +484,15 @@ describe('transfer engine (fake providers)', () => {
         sourceSelection: [{ nodeId: 'cap1', path: 'cap1.bin', isFolder: false }],
         destFolderId: 'dest-root',
       });
-      // Crosses the cap on the first chunk, so it must not complete yet.
       await new Promise((r) => setTimeout(r, 1500));
       expect(await jobState(jobId)).not.toBe('completed');
-      const [acct] = await handle.db.select().from(providerAccounts).where(eq(providerAccounts.id, destAccountId));
-      expect(Number(acct!.uploaded24h)).toBeGreaterThanOrEqual(500_000);
+      expect(dest.uploads.size).toBe(0);
 
-      // Simulate the 24h window elapsing; the engine resets the counter and resumes.
+      // A fixed window would have reset here; the rolling one waits until those bytes are 24 hours old.
       await handle.db
-        .update(providerAccounts)
-        .set({ uploaded24hResetAt: new Date(Date.now() - 3600 * 1000) })
-        .where(eq(providerAccounts.id, destAccountId));
+        .update(uploadUsage)
+        .set({ at: new Date(Date.now() - 25 * 3600_000) })
+        .where(eq(uploadUsage.id, earlier!.id));
       await poll(() => jobState(jobId), (s) => s === 'completed' || s === 'failed', 20_000);
       expect(await jobState(jobId)).toBe('completed');
 
@@ -501,10 +500,15 @@ describe('transfer engine (fake providers)', () => {
       expect(createHash('md5').update(upload.received).digest('hex')).toBe(
         createHash('md5').update(genBytes(size, 55)).digest('hex'),
       );
+      // Its bytes are counted in the rolling window.
+      const [acct] = await handle.db.select().from(providerAccounts).where(eq(providerAccounts.id, destAccountId));
+      expect(Number(acct!.uploaded24h)).toBe(size);
     } finally {
       await engine.stop();
+      await handle.db.delete(uploadUsage);
     }
   });
+
 });
 
 describe('original folder dates', () => {

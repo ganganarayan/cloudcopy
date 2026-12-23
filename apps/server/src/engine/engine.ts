@@ -863,10 +863,14 @@ export class TransferEngine {
       this.resetCheckedAt = Date.now();
       await this.db
         .execute(
-          sql`UPDATE provider_accounts SET uploaded_24h = 0, uploaded_24h_reset_at = now() + interval '24 hours'
-              WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now() AND uploaded_24h > 0`,
+          sql`UPDATE provider_accounts pa SET uploaded_24h = (
+                SELECT COALESCE(sum(u.bytes), 0) FROM upload_usage u
+                WHERE u.account_id = pa.id AND u.at > now() - interval '24 hours'),
+              uploaded_24h_reset_at = NULL
+              WHERE uploaded_24h_reset_at IS NOT NULL AND uploaded_24h_reset_at <= now()`,
         )
         .catch(() => undefined);
+      await this.db.execute(sql`DELETE FROM upload_usage WHERE at < now() - interval '2 days'`).catch(() => undefined);
     }
     this.limit.concurrency = this.maxFiles; // can be changed in Settings
     while (this.running && Date.now() >= this.holdUntil) {
@@ -957,21 +961,33 @@ export class TransferEngine {
         : size.over !== undefined
           ? sql`jf.size_bytes DESC`
           : sql`jf.source_path`;
+    const cap = this.config.engine.destDailyCapBytes;
     const res = await this.db.execute(sql`
       WITH pick AS (
         -- The oldest running job with a file to give.
-        SELECT j.id, ${split} AS split, ${cf} AS cf FROM jobs j
+        SELECT j.id, ${split} AS split, ${cf} AS cf, ${cap}::bigint - u.used AS room FROM jobs j
         JOIN provider_accounts pa ON pa.id = j.dest_account_id
         JOIN provider_accounts sa ON sa.id = j.source_account_id
+        -- What the account took in the last 24 hours, and what is still on its way into it.
+        CROSS JOIN LATERAL (
+          SELECT (SELECT COALESCE(sum(us.bytes), 0) FROM upload_usage us
+                  WHERE us.account_id = pa.id AND us.at > now() - interval '24 hours')
+               + (SELECT COALESCE(sum(GREATEST(0, w.size_bytes - w.committed_offset)), 0) FROM job_files w
+                  JOIN jobs wj ON wj.id = w.job_id
+                  WHERE wj.dest_account_id = pa.id AND w.state IN ('downloading', 'uploading', 'verifying')) AS used
+        ) u
         WHERE j.state = 'running'
           ${routeOk}
           ${near ? sql`AND j.server = ${SPLIT}` : sql``}
-          AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
+          -- Marked when Google itself refuses, until its next try.
+          AND (pa.uploaded_24h < ${cap}
                OR pa.uploaded_24h_reset_at IS NULL
                OR pa.uploaded_24h_reset_at <= now())
+          AND u.used < ${cap}::bigint
           AND EXISTS (
             SELECT 1 FROM job_files p
             WHERE p.job_id = j.id AND p.state = 'pending' AND p.paused = false
+              AND p.size_bytes <= ${cap}::bigint - u.used
               ${sizeOk(sql`p.size_bytes`)}
               ${bandOk(sql`p.size_bytes`, split, cf)}
           )
@@ -987,6 +1003,7 @@ export class TransferEngine {
         SELECT jf.id FROM job_files jf, pick
         WHERE jf.job_id = pick.id
           AND jf.state = 'pending' AND jf.paused = false
+          AND jf.size_bytes <= pick.room
           ${sizeOk(sql`jf.size_bytes`)}
           ${bandOk(sql`jf.size_bytes`, sql`pick.split`, sql`pick.cf`)}
         -- Big places take the largest files first: that is where the bytes are, and
@@ -1336,16 +1353,38 @@ export class TransferEngine {
         UPDATE jobs SET completed_files = completed_files + 1,
           transferred_bytes = GREATEST(0, transferred_bytes + (SELECT moved FROM f)), updated_at = now()
         WHERE id IN (SELECT job_id FROM f)
+      ), ${this.usageTail(accountId, bytes)}
+    `);
+    return this.usageResult(res.rows[0]);
+  }
+
+  /**
+   * The rest of a statement that counts `bytes` into an account: a row in upload_usage, and the
+   * account's last 24 hours (a true rolling window) with, when that reaches the cap, the time it
+   * falls back to 95% of it as the old uploads drop out of the window. Follows "WITH ... (" CTEs.
+   */
+  private usageTail(accountId: string, bytes: number): SQL {
+    const cap = this.config.engine.destDailyCapBytes;
+    return sql`ins AS (
+        INSERT INTO upload_usage (account_id, bytes) VALUES (${accountId}, ${bytes}::bigint) RETURNING bytes
+      ), r AS (
+        SELECT (SELECT COALESCE(sum(u.bytes), 0) FROM upload_usage u
+                WHERE u.account_id = ${accountId} AND u.at > now() - interval '24 hours') + (SELECT bytes FROM ins) AS used
       )
       UPDATE provider_accounts SET
-        uploaded_24h = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
-                            THEN ${bytes} ELSE uploaded_24h + ${bytes} END,
-        uploaded_24h_reset_at = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
-                            THEN now() + interval '24 hours' ELSE uploaded_24h_reset_at END
+        uploaded_24h = r.used,
+        uploaded_24h_reset_at = CASE WHEN r.used < ${cap}::bigint THEN NULL ELSE COALESCE((
+          SELECT x.at + interval '24 hours' FROM (
+            SELECT u.at, sum(u.bytes) OVER (ORDER BY u.at) AS cum FROM upload_usage u
+            WHERE u.account_id = ${accountId} AND u.at > now() - interval '24 hours'
+          ) x WHERE x.cum >= r.used - ${Math.round(cap * 0.95)}::bigint ORDER BY x.at LIMIT 1
+        ), now() + interval '1 hour') END
+      FROM r
       WHERE id = ${accountId}
-      RETURNING uploaded_24h AS uploaded, uploaded_24h_reset_at AS reset_at
-    `);
-    const row = res.rows[0];
+      RETURNING uploaded_24h AS uploaded, uploaded_24h_reset_at AS reset_at`;
+  }
+
+  private usageResult(row: Record<string, unknown> | undefined): { capped: boolean; resetAt: Date | null } {
     if (!row) return { capped: false, resetAt: null };
     const resetAt = row.reset_at ? new Date(row.reset_at as string) : null;
     const capped = Number(row.uploaded) >= this.config.engine.destDailyCapBytes && resetAt !== null && resetAt.getTime() > Date.now();
@@ -1361,23 +1400,10 @@ export class TransferEngine {
     accountId: string,
     bytes: number,
   ): Promise<{ capped: boolean; resetAt: Date | null }> {
-    const cap = this.config.engine.destDailyCapBytes;
-    const res = await this.db.execute(sql`
-      UPDATE provider_accounts SET
-        uploaded_24h = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
-                            THEN ${bytes} ELSE uploaded_24h + ${bytes} END,
-        uploaded_24h_reset_at = CASE WHEN uploaded_24h_reset_at IS NULL OR uploaded_24h_reset_at <= now()
-                            THEN now() + interval '24 hours' ELSE uploaded_24h_reset_at END
-      WHERE id = ${accountId}
-      RETURNING uploaded_24h AS uploaded, uploaded_24h_reset_at AS reset_at
-    `);
-    const row = res.rows[0];
-    if (!row) return { capped: false, resetAt: null };
-    const uploaded = Number(row.uploaded);
-    const resetAt = row.reset_at ? new Date(row.reset_at as string) : null;
-    const capped = uploaded >= cap && resetAt !== null && resetAt.getTime() > Date.now();
-    return { capped, resetAt };
+    const res = await this.db.execute(sql`WITH ${this.usageTail(accountId, bytes)}`);
+    return this.usageResult(res.rows[0]);
   }
+
 
   /**
    * Drive refused an upload because of the account's limit. The file goes back in line without

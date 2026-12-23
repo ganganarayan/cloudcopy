@@ -52,7 +52,7 @@ const envSchema = z.object({
    * Drive's 750 GB/day so we pause before hitting the hard limit. Decimal GB
    * (x1e9) keeps us safely under whichever unit Google means.
    */
-  ENGINE_DEST_DAILY_CAP_GB: z.coerce.number().positive().default(730),
+  ENGINE_DEST_DAILY_CAP_GB: z.coerce.number().positive().max(740).default(730),
 });
 
 export interface AppConfig extends z.infer<typeof envSchema> {

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
 import type { AppContext } from '../server.js';
+import { MAX_DAILY_CAP_GB } from '../../services/settings.service.js';
 
 const googleBody = z.object({
   clientId: z.string().trim().regex(/^[\w-]+\.apps\.googleusercontent\.com$/),
@@ -118,9 +119,9 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
   app.put('/settings/limits', superAdminOnly, async (req, reply) => {
     const allowed = settings.limits().maxFilesAllowed;
     const b = z
-      .object({ maxFiles: z.number().int().min(1).max(allowed), dailyCapGb: z.number().min(1).max(750) })
+      .object({ maxFiles: z.number().int().min(1).max(allowed), dailyCapGb: z.number().min(1).max(MAX_DAILY_CAP_GB) })
       .safeParse(req.body);
-    if (!b.success) return bad(reply, `Choose 1 to ${allowed} files at once, and a daily limit of 1 to 750 GB`);
+    if (!b.success) return bad(reply, `Choose 1 to ${allowed} files at once, and a daily limit of 1 to ${MAX_DAILY_CAP_GB} GB`);
     await settings.saveLimits(b.data, req.user.id);
     ctx.engine.settingsChanged();
     return { limits: settings.limits() };

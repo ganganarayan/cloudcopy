@@ -564,6 +564,21 @@ export const uploadSessions = pgTable(
   ],
 );
 
+/**
+ * Every upload into a destination account: a chunk, or a whole small file. The daily cap is the
+ * sum of the last 24 hours of these, a true rolling window. Rows older than two days are removed.
+ */
+export const uploadUsage = pgTable(
+  'upload_usage',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    accountId: uuid('account_id').notNull(),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+    bytes: bigint('bytes', { mode: 'number' }).notNull(),
+  },
+  (t) => [index('idx_upload_usage_account_at').on(t.accountId, t.at)],
+);
+
 // ── observability / audit ───────────────────────────────────────────────────
 
 export const logs = pgTable(
