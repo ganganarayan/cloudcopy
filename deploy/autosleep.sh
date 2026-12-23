@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Turns this transfer server off when no app it serves has had a transfer on it for
+# Turns this transfer server off when no app it serves (Cloud Copy, AVideoRouter) has had a transfer on it for
 # IDLE_MIN minutes, or when all that is left waits for a destination's daily upload
 # limit to reset (more than WAIT_MIN minutes away). A stopped Google Cloud machine costs nothing for its processor and
 # memory. The app turns it on again when a transfer is started for it (Settings > Google
@@ -46,6 +46,16 @@ for env in /etc/cloudcopy/*.env; do
 done
 # Nothing running here at all: someone is working on the machine, leave it on.
 (( checked > 0 )) || exit 0
+
+# AVideoRouter's transfer servers share this machine and turn it on the same way. Each
+# writes how many videos it is carrying to /run/avr-transfer-NAME/active, on every change.
+# Busy: one carrying a video, or one that finished one in the last IDLE_MIN minutes (the
+# next video of a run usually follows within seconds).
+for f in /run/avr-transfer-*/active; do
+  [[ -f "$f" ]] || continue
+  [[ "$(cat "$f" 2>/dev/null)" == "0" ]] || exit 0
+  [[ -z "$(find "$f" -mmin "-$IDLE_MIN" 2>/dev/null)" ]] || exit 0
+done
 
 logger -t cloudcopy-autosleep "no transfer can go on for now, turning the machine off"
 systemctl poweroff
