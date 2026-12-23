@@ -409,6 +409,41 @@ describe('transfer engine (fake providers)', () => {
     }
   });
 
+  it('starts the file again on a new session when Google refuses the old one but takes new uploads', async () => {
+    const source = new FakeSourceProvider();
+    const dest = new FakeDestProvider();
+    const size = 600_000;
+    source.addFile('f9', size, 29);
+    const old = await dest.createUpload({ name: 'f9.bin', parentId: 'dest-root', size });
+    dest.uploads.get(old.sessionUri)!.received = genBytes(size, 29).subarray(0, 200_000);
+    dest.refusedSessions.add(old.sessionUri);
+
+    const [job] = await handle.db
+      .insert(jobs)
+      .values({ userId, name: 'refused session', sourceAccountId, destAccountId, sourceSelection: [], destFolderId: 'dest-root', state: 'running', totalFiles: 1, totalBytes: size, startedAt: new Date() })
+      .returning({ id: jobs.id });
+    const [file] = await handle.db
+      .insert(jobFiles)
+      .values({ jobId: job!.id, state: 'pending', sourceNodeId: 'f9', sourcePath: 'f9.bin', destParentId: 'dest-root', sizeBytes: size, chunkSize: config.engine.chunkSize, committedOffset: 200_000 })
+      .returning({ id: jobFiles.id });
+    await handle.db.insert(uploadSessions).values({ jobFileId: file!.id, providerId: 'gdrive', sessionUri: old.sessionUri, state: 'open', lastOffset: 200_000 });
+
+    const engine = makeEngine(source, dest);
+    await engine.start();
+    try {
+      await poll(() => jobState(job!.id), (s) => s === 'completed' || s === 'failed');
+      expect(await jobState(job!.id)).toBe('completed');
+      const fresh = [...dest.uploads.entries()].find(([uri]) => uri !== old.sessionUri)![1];
+      expect(createHash('md5').update(fresh.received).digest('hex')).toBe(createHash('md5').update(genBytes(size, 29)).digest('hex'));
+      // The refused session got nothing more; the file went in whole on the new one.
+      expect(dest.uploads.get(old.sessionUri)!.received.length).toBe(200_000);
+      const sessions = await handle.db.select().from(uploadSessions).where(eq(uploadSessions.jobFileId, file!.id));
+      expect(sessions).toHaveLength(2);
+    } finally {
+      await engine.stop();
+    }
+  });
+
   it('pauses at the destination daily cap and resumes after the window resets', async () => {
     const source = new FakeSourceProvider();
     const dest = new FakeDestProvider();

@@ -43,6 +43,8 @@ export interface Job {
   conflicts: number;
   /** The destination reached its daily upload limit: its files wait until this time (ISO). */
   limitUntil?: string | null;
+  /** Google has stopped taking uploads into the destination (its daily cap). */
+  cap?: CapInfo | null;
   /** Average bytes per second of each direction while it was busy. Null for older transfers. */
   downloadBps: number | null;
   uploadBps: number | null;
@@ -68,6 +70,14 @@ export interface RouteCard {
   completedFiles: number;
   failedFiles: number;
   transferredBytes: number;
+}
+
+export interface CapInfo {
+  since: string;
+  liftsAround: string;
+  nextTry: string | null;
+  bytes: number;
+  transfers: { name: string; bytes: number }[];
 }
 
 /** One stretch of a transfer on one route, from a start or resume to the next stop. */

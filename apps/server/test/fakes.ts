@@ -271,8 +271,13 @@ export class FakeDestProvider implements CloudProvider {
     }
     return Promise.resolve({ done: false, committedOffset: u.received.length });
   }
+  /** Sessions Google refuses to report on (403 "User rate limit exceeded"), while new ones work. */
+  refusedSessions = new Set<string>();
   async probeUpload(session: UploadSession, _total: number): Promise<UploadProbe> {
     this.online('probeUpload');
+    if (this.refusedSessions.has(session.sessionUri)) {
+      throw new ProviderError('rate_limited', 'Drive probeUpload failed: 403 {"reason": "userRateLimitExceeded"}', { retryAfterMs: 1 });
+    }
     const u = this.uploads.get(session.sessionUri);
     if (!u) return Promise.resolve({ status: 'expired', committedOffset: 0 });
     if (u.done) return Promise.resolve({ status: 'completed', committedOffset: u.size, file: this.toObject(u) });

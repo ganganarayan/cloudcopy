@@ -1590,25 +1590,33 @@ export class TransferEngine {
       .where(and(eq(uploadSessions.jobFileId, file.id), eq(uploadSessions.state, 'open')))
       .limit(1);
 
+    // Set when Google refuses even to say how far an old session got (403 "User rate limit
+    // exceeded"). A session opened at the daily limit can stay refused after the limit is gone,
+    // so a fresh one is tried: only if Google refuses that too is the account really at its limit,
+    // and then the old session is kept for the next try.
+    let refusedSession: string | null = null;
     if (existing[0]) {
       const session = { sessionUri: existing[0].sessionUri };
       // No connection is not an expired session: keep the checkpoint and try again later.
       const probe = await withRetry(() => dest.probeUpload(session, file.sizeBytes)).catch((err: unknown) => {
+        if (isUploadLimit(err)) return 'refused' as const;
         if (err instanceof ProviderError && err.retryable) throw err;
         return null;
       });
-      if (probe?.status === 'open') {
+      if (probe === 'refused') {
+        refusedSession = existing[0].id;
+      } else if (probe?.status === 'open') {
         if (probe.committedOffset !== file.committedOffset) {
           await this.setOffset(file.id, probe.committedOffset);
         }
         return { session, committedOffset: probe.committedOffset };
       }
-      if (probe?.status === 'completed' && probe.file) {
+      if (probe !== 'refused' && probe?.status === 'completed' && probe.file) {
         await this.db.update(uploadSessions).set({ state: 'completed' }).where(eq(uploadSessions.id, existing[0].id));
         return { session, committedOffset: file.sizeBytes, doneFile: probe.file };
       }
       // expired
-      await this.db.update(uploadSessions).set({ state: 'expired' }).where(eq(uploadSessions.id, existing[0].id));
+      if (probe !== 'refused') await this.db.update(uploadSessions).set({ state: 'expired' }).where(eq(uploadSessions.id, existing[0].id));
     }
 
     // The source's own name: a name containing '/' would be cut short by basename().
@@ -1628,6 +1636,10 @@ export class TransferEngine {
         throw new ProviderError('not_found', `Destination folder not found: ${again.message}`, { cause: again });
       });
     });
+    if (refusedSession !== null) {
+      await this.db.update(uploadSessions).set({ state: 'expired' }).where(eq(uploadSessions.id, refusedSession));
+      this.log.warn('engine', 'Google refused an old upload session but took a new one: the file starts again', { path: file.sourcePath }, { jobId: file.jobId, jobFileId: file.id });
+    }
     await this.db.insert(uploadSessions).values({
       jobFileId: file.id,
       providerId: dest.id,

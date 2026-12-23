@@ -10,6 +10,19 @@ import { SPLIT, SPLIT_ROUTES } from '../../engine/route-bands.js';
 import { runSegments, type JobMark, type MinuteBucket, type StopKind } from '../../services/run-segments.js';
 
 const SPLIT_ROUTE_NAMES: readonly string[] = SPLIT_ROUTES;
+const ENDED_STATES: readonly string[] = ['completed', 'failed', 'cancelled'];
+/** Files this small still get into Drive while Google refuses the rest. */
+const TINY_BYTES = 1_000_000;
+
+/** Google has stopped taking uploads into a Drive account (its daily cap). */
+export interface CapInfo {
+  since: string;
+  liftsAround: string;
+  nextTry: string | null;
+  /** What went into the account in the 24 hours before it stopped. */
+  bytes: number;
+  transfers: { name: string; bytes: number }[];
+}
 
 const selectionEntry = z.object({
   nodeId: z.string(),
@@ -87,12 +100,14 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
     const conflicts = new Map(waiting.map((w) => [w.jobId, w.n]));
     const limits = await limitedUntil(rows.map((j) => j.destAccountId));
     const routes = await routesOf(rows.filter((j) => j.server === SPLIT), limits);
+    const caps = await capsOf(rows.filter((j) => !ENDED_STATES.includes(j.state)).map((j) => j.destAccountId), limits);
     return {
       jobs: rows.map((j) => ({
         ...jobSummary(j),
         ...ctx.engine.live(j.id),
         conflicts: conflicts.get(j.id) ?? 0,
         limitUntil: limits.get(j.destAccountId) ?? null,
+        cap: ENDED_STATES.includes(j.state) ? null : (caps.get(j.destAccountId) ?? null),
         ...(routes.get(j.id) ?? {}),
       })),
     };
@@ -132,6 +147,55 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
           live: ctx.engine.liveByRoute(j.id),
           limitUntil: limits.get(j.destAccountId) ?? null,
         }),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Google Drive accounts that Google has stopped taking uploads into (refused in the last three
+   * hours, or marked at the limit): since when, how much went in during the 24 hours before, from
+   * which transfers, when Google should lift it (about 24 hours after it began) and the next try.
+   */
+  async function capsOf(accountIds: string[], limits: Map<string, string>): Promise<Map<string, CapInfo>> {
+    const ids = [...new Set(accountIds)];
+    const out = new Map<string, CapInfo>();
+    for (const acc of ids) {
+      const refused = await ctx.db.execute(sql`
+        SELECT max(l.ts) AS last FROM logs l JOIN jobs j ON j.id = l.job_id
+        WHERE j.dest_account_id = ${acc} AND l.message LIKE 'Google refuses uploads%' AND l.ts > now() - interval '3 hours'
+      `);
+      const lastRefusal = refused.rows[0]?.last ? new Date(refused.rows[0].last as string) : null;
+      if (!lastRefusal && !limits.has(acc)) continue;
+      // The last real file through (tiny files still pass while Google refuses the rest).
+      const through = await ctx.db.execute(sql`
+        SELECT max(f.finished_at) AS at FROM job_files f JOIN jobs j ON j.id = f.job_id
+        WHERE j.dest_account_id = ${acc} AND f.state = 'completed' AND f.size_bytes > ${TINY_BYTES}
+      `);
+      const lastThrough = through.rows[0]?.at ? new Date(through.rows[0].at as string) : null;
+      if (!lastThrough) continue;
+      const first = await ctx.db.execute(sql`
+        SELECT min(l.ts) AS at FROM logs l JOIN jobs j ON j.id = l.job_id
+        WHERE j.dest_account_id = ${acc} AND l.ts >= ${lastThrough.toISOString()}::timestamptz
+          AND (l.message LIKE 'Google refuses uploads%' OR l.message LIKE 'no connection or quota used up%')
+      `);
+      const since = first.rows[0]?.at ? new Date(first.rows[0].at as string) : lastThrough;
+      const by = await ctx.db.execute(sql`
+        SELECT j.name, sum(f.size_bytes)::bigint AS bytes FROM job_files f JOIN jobs j ON j.id = f.job_id
+        WHERE j.dest_account_id = ${acc} AND f.state = 'completed'
+          AND f.finished_at > ${lastThrough.toISOString()}::timestamptz - interval '24 hours'
+          AND f.finished_at <= ${lastThrough.toISOString()}::timestamptz
+        GROUP BY j.id, j.name ORDER BY 2 DESC
+      `);
+      const transfers = by.rows.map((r) => ({ name: r.name as string, bytes: Number(r.bytes) }));
+      const marked = limits.get(acc);
+      const nextTry = marked ?? (lastRefusal ? new Date(lastRefusal.getTime() + 60 * 60_000).toISOString() : null);
+      out.set(acc, {
+        since: since.toISOString(),
+        liftsAround: new Date(since.getTime() + 24 * 3600_000).toISOString(),
+        nextTry,
+        bytes: transfers.reduce((n, t) => n + t.bytes, 0),
+        transfers,
       });
     }
     return out;

@@ -9,6 +9,7 @@ import {
   PROVIDER_NAMES,
   SERVER_NAMES,
   type Account,
+  type CapInfo,
   type ConflictAction,
   type Job,
   type JobFile,
@@ -197,8 +198,8 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
     ['Average download', average(j.downloadBps)],
     ['Average upload', average(j.uploadBps)],
     ['Transferred', `${formatBytes(j.transferredBytes)} of ${formatBytes(j.totalBytes)}`, allUnits(j.transferredBytes)],
-    j.limitUntil && j.activeFiles === 0
-      ? ['Tries again at', formatIST(j.limitUntil), `${formatDuration(took(j))} so far`]
+    (j.limitUntil || j.cap?.nextTry) && j.activeFiles === 0
+      ? ['Tries again at', tryAt(j.limitUntil ?? j.cap!.nextTry!), `${formatDuration(took(j))} so far`]
       : ['Time left', j.speedBps > 0 ? formatDuration(left / j.speedBps) : '-', `${formatDuration(took(j))} so far`],
     ['Started', j.startedAt ? formatIST(j.startedAt) : 'Not yet'],
   ];
@@ -242,11 +243,16 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
         ))}
       </dl>
       {j.routes && j.routes.length > 0 && <RouteCards routes={j.routes} />}
-      {j.limitUntil && j.activeFiles === 0 && (
-        <p className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm">
-          This Google Drive account has reached Google's daily upload limit (750 GB in any 24 hours). This transfer
-          waits and tries again at {formatIST(j.limitUntil)} by itself; nothing is lost and you need not do anything.
-        </p>
+      {j.cap && j.activeFiles === 0 ? (
+        <CapNote cap={j.cap} />
+      ) : (
+        j.limitUntil &&
+        j.activeFiles === 0 && (
+          <p className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm">
+            This Google Drive account has reached Google's daily upload limit (750 GB in any 24 hours). This transfer
+            waits and tries again at {formatIST(j.limitUntil)} by itself; nothing is lost and you need not do anything.
+          </p>
+        )
       )}
       {j.conflicts > 0 && (
         <div className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm flex flex-wrap items-center gap-2">
@@ -304,6 +310,41 @@ function RouteCards({ routes }: { routes: RouteCard[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/** A retry time; one already past reads as "any moment". */
+const tryAt = (iso: string) => (Date.parse(iso) <= Date.now() ? 'Any moment' : formatIST(iso));
+
+/** Why a transfer waits on Google's daily upload cap, with the figures behind it. */
+function CapNote({ cap }: { cap: CapInfo }) {
+  const lifted = Date.parse(cap.liftsAround) <= Date.now();
+  return (
+    <div className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm space-y-1.5">
+      <p>
+        Google has not taken uploads into this Google Drive account since {formatIST(cap.since)}. Google lets one account take in
+        about 750 GB a day, counting every transfer into it, and {formatBytes(cap.bytes)} went in during the 24 hours before that
+        {cap.transfers.length > 1 ? ':' : '.'}
+      </p>
+      {cap.transfers.length > 1 && (
+        <ul className="list-disc pl-5 text-slate-300">
+          {cap.transfers.slice(0, 4).map((t) => (
+            <li key={t.name}>
+              {t.name}: {formatBytes(t.bytes)}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p>
+        {lifted
+          ? `Google usually lifts this about 24 hours after it begins, which was ${formatIST(cap.liftsAround)}, so it should go on at the next try.`
+          : `Google usually lifts this about 24 hours after it begins, so around ${formatIST(cap.liftsAround)}.`}{' '}
+        This transfer tries again by itself about once an hour
+        {cap.nextTry ? ` (next: ${tryAt(cap.nextTry).replace('Any', 'any')})` : ''}. Nothing is lost
+        and you need not do anything.
+      </p>
+      <p className="text-xs text-slate-400">Two large transfers into the same Google account on one day share that 750 GB.</p>
+    </div>
   );
 }
 
