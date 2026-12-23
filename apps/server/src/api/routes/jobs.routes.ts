@@ -28,7 +28,7 @@ const createJobBody = z.object({
 const notFound = { statusCode: 404, error: 'NotFound', message: 'job not found' };
 
 export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
-  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake);
+  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake, ctx.cloudflare);
 
   async function ownJob(userId: string, id: string) {
     const rows = await ctx.db
@@ -43,13 +43,21 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
     const body = createJobBody.parse(req.body);
     const wanted = [...new Set([body.sourceAccountId, body.destAccountId])];
     const owned = await ctx.db
-      .select({ id: providerAccounts.id })
+      .select({ id: providerAccounts.id, providerId: providerAccounts.providerId })
       .from(providerAccounts)
       .where(and(inArray(providerAccounts.id, wanted), eq(providerAccounts.userId, req.user.id)));
     if (owned.length !== wanted.length) {
       return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     }
     const server = body.server ?? (await servers.selected(req.user.id));
+    const kindOf = (id: string) => owned.find((o) => o.id === id)?.providerId;
+    if (server === 'cloudflare' && (kindOf(body.sourceAccountId) !== 'mega' || kindOf(body.destAccountId) !== 'gdrive')) {
+      return reply.status(409).send({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'Cloudflare carries only MEGA to Google Drive. Choose Google Cloud or Oracle Cloud under "Run transfers on" for this one.',
+      });
+    }
     // A sleeping server is turned on: the transfer waits in line until it is up.
     if (!(await servers.list()).some((s) => s.kind === server && (s.online || s.wakes))) {
       return reply.status(409).send({
@@ -60,6 +68,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
     }
     const id = await ctx.engine.createJob({ userId: req.user.id, ...body, server });
     ctx.wake.nudge(server);
+    if (server === 'cloudflare') ctx.cloudflareRunner?.now();
     return reply.status(201).send({ id });
   });
 
@@ -158,7 +167,10 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       const job = await ownJob(req.user.id, id);
       if (!job) return reply.status(404).send(notFound);
       await ctx.engine[action](id);
-      if (action === 'resume' || action === 'retry') ctx.wake.nudge(job.server as TransferServer);
+      if (action === 'resume' || action === 'retry') {
+        ctx.wake.nudge(job.server as TransferServer);
+        if (job.server === 'cloudflare') ctx.cloudflareRunner?.now();
+      }
       return { ok: true };
     });
   }
@@ -178,7 +190,10 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
         : [];
       if (!file[0]) return reply.status(404).send(notFound);
       await ctx.engine[method as (typeof fileActions)[keyof typeof fileActions]](fileId);
-      if (action === 'resume') ctx.wake.nudge(job!.server as TransferServer);
+      if (action === 'resume') {
+        ctx.wake.nudge(job!.server as TransferServer);
+        if (job!.server === 'cloudflare') ctx.cloudflareRunner?.now();
+      }
       return { ok: true };
     });
   }

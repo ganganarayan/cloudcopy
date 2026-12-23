@@ -19,6 +19,8 @@ import { buildServer } from './api/server.js';
 import { listenSignals, sendSignals, type NewsSignal, type WorkSignal } from './realtime/signals.js';
 import { startWorker } from './worker.js';
 import { ServerWake } from './services/server-wake.service.js';
+import { CloudflareRoute } from './services/cloudflare.service.js';
+import { CloudflareRunner } from './cloudflare-runner.js';
 
 // The same program in two roles. With TRANSFER_SERVER set it carries transfers and nothing else.
 // Without it, it is the app: pages, sign-in, lists and the database, and no file data.
@@ -95,6 +97,19 @@ async function runApp(): Promise<void> {
   const tell = (s: WorkSignal) =>
     void sendSignals(db, 'work', [s]).catch((err: Error) => log.warn('system', 'transfer servers not told', { err: err.message }));
   const engine = new TransferEngine(config, db, log, events, bus, metrics, registry, remote ? { kind: 'app', tell } : { kind: 'all' });
+  const cloudflare = new CloudflareRoute(config, db);
+  engine.cloudflare = cloudflare;
+  // Cloudflare transfers are carried out here, by a transfer-server engine of their own, with
+  // its own bus and events: its news reaches the app the way a machine's does.
+  const cloudflareRunner = remote
+    ? new CloudflareRunner(db, log, () => {
+        const cfEvents = new EventService(db);
+        const cfBus = new ProgressBus();
+        const cfEngine = new TransferEngine(config, db, log, cfEvents, cfBus, metrics, new ProviderRegistry(config), { kind: 'server', name: 'cloudflare' });
+        cfEngine.cloudflare = cloudflare;
+        return startWorker('cloudflare', { config, db, log, events: cfEvents, bus: cfBus, engine: cfEngine, settings });
+      })
+    : undefined;
 
   const index = new FileIndex(db, registry, log);
   const files = new FilesService(db, index, registry, log);
@@ -126,6 +141,7 @@ async function runApp(): Promise<void> {
   const listenNews = () => {
     usedAt = Date.now();
     void wake.tick(); // someone is here: wake a server whose work can go on
+    cloudflareRunner?.ensure();
     if (!remote || stopNews) return;
     stopNews = listenSignals<NewsSignal>(config.DATABASE_URL, 'news', (n) => {
       if (n.k === 'bus') bus.publish(n.event);
@@ -140,7 +156,7 @@ async function runApp(): Promise<void> {
     void stop().catch(() => {});
   }, 60_000);
   idle.unref();
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, onUse: listenNews });
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, cloudflare, cloudflareRunner, onUse: listenNews });
   listenNews();
   const stopListening = async () => {
     clearInterval(idle);
@@ -154,6 +170,7 @@ async function runApp(): Promise<void> {
 
   onShutdown(async () => {
     files.stop();
+    await cloudflareRunner?.shutdown();
     await stopListening();
     await engine.stop();
     await app.close();

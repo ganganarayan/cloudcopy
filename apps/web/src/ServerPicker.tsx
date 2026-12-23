@@ -64,7 +64,11 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
           </span>
         )}
       </div>
-      <p className="text-xs text-slate-400">For new transfers. Files go straight from cloud to cloud through this server.</p>
+      <p className="text-xs text-slate-400">
+        {list.selected === 'cloudflare'
+          ? 'For new transfers from MEGA to Google Drive. The files go through a Cloudflare Worker, straight from cloud to cloud.'
+          : 'For new transfers. Files go straight from cloud to cloud through this server.'}
+      </p>
     </div>
   );
 }

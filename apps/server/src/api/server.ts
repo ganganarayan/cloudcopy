@@ -28,6 +28,7 @@ import { registerServerRoutes } from './routes/servers.routes.js';
 import { registerMcpRoutes, registerMcpSettingsRoutes } from './routes/mcp.routes.js';
 import { McpOAuth } from '../mcp/oauth.js';
 import type { ServerWake } from '../services/server-wake.service.js';
+import type { CloudflareRoute } from '../services/cloudflare.service.js';
 
 export interface AppContext {
   config: AppConfig;
@@ -44,6 +45,9 @@ export interface AppContext {
   index: FileIndex;
   files: FilesService;
   wake: ServerWake;
+  cloudflare: CloudflareRoute;
+  /** Starts carrying out Cloudflare transfers in this process when there are any. */
+  cloudflareRunner?: { ensure(): void; now(): void };
   /** Called on every request: the app is in use. */
   onUse?: () => void;
 }

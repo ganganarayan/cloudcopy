@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { TRANSFER_SERVERS } from './services/transfer-servers.service.js';
+import { MACHINES } from './services/transfer-servers.service.js';
 
 /** Drive resumable uploads require chunk sizes in multiples of 256 KiB. */
 export const CHUNK_SIZE_MULTIPLE = 262_144;
@@ -16,7 +16,7 @@ const envSchema = z.object({
    * Set on a transfer server only: this process then carries the transfers marked for it
    * and has no web address. DATABASE_URL and CREDENTIALS_KEY are those of the app.
    */
-  TRANSFER_SERVER: z.enum(TRANSFER_SERVERS).optional(),
+  TRANSFER_SERVER: z.enum(MACHINES).optional(),
   REDIS_URL: z.string().optional(), // required from Phase 4B
 
   /** 32-byte base64 key for AES-256-GCM sealing of provider credentials. */

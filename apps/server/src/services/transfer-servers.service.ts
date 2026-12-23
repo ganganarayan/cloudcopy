@@ -2,11 +2,18 @@ import { eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { settings, transferServers } from '../db/schema.js';
 import type { ServerWake } from './server-wake.service.js';
+import type { CloudflareRoute } from './cloudflare.service.js';
 
-/** Machines that can carry a transfer. The app itself never does: file data goes from cloud to cloud through one of these. */
-export const TRANSFER_SERVERS = ['google', 'oracle'] as const;
+/**
+ * Routes that can carry a transfer. The app itself never carries file data: it goes from
+ * cloud to cloud through one of these. Cloudflare is a Worker, not a machine: the app
+ * plans its transfers and the Worker moves the bytes (MEGA to Drive only).
+ */
+export const TRANSFER_SERVERS = ['google', 'oracle', 'cloudflare'] as const;
 export type TransferServer = (typeof TRANSFER_SERVERS)[number];
-export const SERVER_LABELS: Record<TransferServer, string> = { google: 'Google Cloud', oracle: 'Oracle Cloud' };
+export const SERVER_LABELS: Record<TransferServer, string> = { google: 'Google Cloud', oracle: 'Oracle Cloud', cloudflare: 'Cloudflare' };
+/** The machines that run this program as a transfer server (TRANSFER_SERVER). */
+export const MACHINES = ['google', 'oracle'] as const;
 
 /** A server reports every few seconds. Silent for this long, it counts as not connected. */
 const SILENT_SEC = 30;
@@ -19,6 +26,7 @@ export class TransferServers {
     private readonly local = false,
     /** Turns a sleeping server on. Left out on the transfer servers themselves. */
     private readonly wake?: ServerWake,
+    private readonly cloudflare?: CloudflareRoute,
   ) {}
 
   async list() {
@@ -32,7 +40,12 @@ export class TransferServers {
       .from(transferServers);
     const wakes = new Set<TransferServer>();
     for (const kind of TRANSFER_SERVERS) if (await this.wake?.configured(kind)) wakes.add(kind);
+    const cloudflareOnline = (await this.cloudflare?.online()) ?? false;
     return TRANSFER_SERVERS.map((kind) => {
+      if (kind === 'cloudflare') {
+        // Answering is what counts: the app itself carries out its transfers' plans.
+        return { kind, label: SERVER_LABELS[kind], online: cloudflareOnline, lastSeenAt: null, commit: null, wakes: false };
+      }
       const row = rows.find((r) => r.kind === kind);
       return {
         kind,

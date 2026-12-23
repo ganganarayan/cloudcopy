@@ -31,3 +31,6 @@ client_secret*.json
 
 # Google Cloud service account key for machine wake (never commit)
 gcp-wake-key.json
+
+# Wrangler state of the Cloudflare Worker
+.wrangler/

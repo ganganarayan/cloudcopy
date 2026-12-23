@@ -1,4 +1,5 @@
 import { ServerWake } from '../src/services/server-wake.service.js';
+import { CloudflareRoute } from '../src/services/cloudflare.service.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -86,7 +87,7 @@ beforeAll(async () => {
   cookie = `cc_session=${await auth.startSession(userId)}`;
   app = await buildServer({
     config, db, log, events, flags: new FlagsService(db), metrics, accounts: new ProviderAccountService(config, db),
-    engine, bus, auth, settings: new SettingsService(config, db), index, files: new FilesService(db, index, registry, log), wake: new ServerWake(config, db, log, true),
+    engine, bus, auth, settings: new SettingsService(config, db), index, files: new FilesService(db, index, registry, log), wake: new ServerWake(config, db, log, true), cloudflare: new CloudflareRoute(config, db),
   });
 });
 

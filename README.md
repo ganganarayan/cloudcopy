@@ -63,6 +63,7 @@ There is one app with one address, one sign-in and one database: the one on Rail
 - A transfer server is the same program with `TRANSFER_SERVER=google` or `oracle`. It has no web address: it connects to the app's database, takes the transfers marked for it and reports back. PostgreSQL LISTEN/NOTIFY makes that quick; a lost message only costs a few seconds.
 - Set up or update one with [deploy/transfer-server.sh](deploy/transfer-server.sh). `NAME` (staging, production) lets one machine serve both. Update the app first, then the transfer servers, because the app changes the database.
 - In development (`npm run dev`) the app carries the transfers itself.
+- **Cloudflare** is a third route, for MEGA to Google Drive only: a Cloudflare Worker ([deploy/cloudflare](deploy/cloudflare)) moves the bytes, one piece of at most 64 MiB per request, and the app plans the files, opens the Drive uploads and records progress in its own process while such a transfer is open. Its address and secret are set in Settings. Drive to MEGA stays on Google or Oracle.
 
 ## Monorepo
 

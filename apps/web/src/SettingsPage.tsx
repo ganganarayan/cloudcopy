@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings } from './api.js';
+import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -34,6 +34,7 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       <McpSection onToast={onToast} />
       <PasswordSection email={email} onToast={onToast} />
       {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
+      {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
     </div>
   );
@@ -232,6 +233,74 @@ function WakeSection({ saved, onToast }: SectionProps & { saved: WakeSettings | 
         {status && (
           <p role="status" className="text-sm text-emerald-400">
             Saved. Google accepts the key and finds the machine: {MACHINE_STATE[status] ?? status.toLowerCase()}.
+          </p>
+        )}
+      </form>
+    </Section>
+  );
+}
+
+function CloudflareSection({ saved, onToast }: SectionProps & { saved: CloudflareSettings | null }) {
+  const [cf, setCf] = useState(saved);
+  const [url, setUrl] = useState(saved?.url ?? '');
+  const [secret, setSecret] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setStatus(null);
+    try {
+      const r = await api.saveCloudflare({ url: url.trim(), secret: secret.trim() || undefined });
+      setCf(r.cloudflare);
+      setUrl(r.cloudflare.url);
+      setSecret('');
+      setStatus(r.status);
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section
+      title="Cloudflare route"
+      text="A Cloudflare Worker that carries MEGA to Google Drive transfers, with no machine of your own. Choose Cloudflare under Run transfers on. Drive to MEGA still runs on Google Cloud or Oracle Cloud."
+    >
+      <form onSubmit={submit} className="space-y-4">
+        <Labelled label="Worker address" hint="As Cloudflare shows it after deploying, for example https://cloudcopy-transfer.NAME.workers.dev">
+          <input className={input} type="url" required autoComplete="off" value={url} onChange={(e) => setUrl(e.target.value)} />
+        </Labelled>
+        <Labelled
+          label="Secret"
+          hint={
+            cf ? (
+              <>
+                Saved: <span className="font-mono text-slate-200">{cf.secretMask}</span>. Leave the field empty to keep it.
+              </>
+            ) : (
+              'The TRANSFER_SECRET set on the Worker.'
+            )
+          }
+        >
+          <PasswordInput
+            className={input}
+            name="cloudflare-secret"
+            autoComplete="off"
+            required={!cf}
+            placeholder={cf ? 'Enter a new secret to replace it' : ''}
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+          />
+        </Labelled>
+        <button className={save} disabled={busy}>
+          {busy ? 'Checking the Worker…' : 'Save and check'}
+        </button>
+        {status && (
+          <p role="status" className="text-sm text-emerald-400">
+            Saved. {status}.
           </p>
         )}
       </form>

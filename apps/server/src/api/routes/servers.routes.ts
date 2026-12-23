@@ -7,7 +7,7 @@ const choice = z.object({ kind: z.enum(TRANSFER_SERVERS) });
 
 /** Which machine carries the transfers. The app and its address stay the same. */
 export function registerServerRoutes(app: FastifyInstance, ctx: AppContext): void {
-  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake);
+  const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake, ctx.cloudflare);
   const list = async (userId: string) => ({ selected: await servers.selected(userId), servers: await servers.list() });
 
   app.get('/servers', (req) => list(req.user.id));

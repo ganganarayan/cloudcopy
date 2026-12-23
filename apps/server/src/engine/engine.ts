@@ -22,6 +22,8 @@ import { planFolder, type PlannedFile } from './conflicts.js';
 import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
 import { PipeClient, pipeAvailable } from './pipe.js';
+import { CloudflarePipe } from './cloudflare-pipe.js';
+import type { CloudflareRoute } from '../services/cloudflare.service.js';
 import { QUICK, fetchWhole } from './quick.js';
 
 /** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
@@ -172,6 +174,9 @@ export class TransferEngine {
 
   /** Lists the source from the database where that is possible. Set at start-up. */
   sourceLister?: (accountId: string) => Promise<Pick<CloudProvider, 'listFiles' | 'listFolders' | 'getMetadata'> | null>;
+
+  /** The Cloudflare Worker that carries the bytes of transfers marked 'cloudflare'. Set at start-up. */
+  cloudflare?: CloudflareRoute;
 
   constructor(
     private readonly config: AppConfig,
@@ -943,7 +948,9 @@ export class TransferEngine {
     const opts = parseTransferOptions(job.options);
     let progressed = false;
     let stream: Readable | undefined;
-    let pipe: PipeClient | undefined;
+    let pipe: PipeClient | CloudflarePipe | undefined;
+    // On the Cloudflare route the bytes go only through the Worker, never through this process.
+    const viaCloudflare = job.server === 'cloudflare';
     try {
       const [source, dest] = await Promise.all([
         this.connectAccount(job.sourceAccountId),
@@ -956,7 +963,7 @@ export class TransferEngine {
         return null;
       });
 
-      if (await this.canQuick(file, source, dest)) {
+      if (!viaCloudflare && (await this.canQuick(file, source, dest))) {
         await this.quickFile(file, job, opts, source, dest, original, signal);
         return;
       }
@@ -987,10 +994,30 @@ export class TransferEngine {
       let pieces: AsyncGenerator<Piece>;
       // MEGA to Drive: the bytes go through a worker thread, never through this one.
       const raw =
-        offset < file.sizeBytes && offset % 16 === 0 && source.rawDownload && dest.rawUploadUrl && dest.rawUploadResult && pipeAvailable()
+        !viaCloudflare && offset < file.sizeBytes && offset % 16 === 0 && source.rawDownload && dest.rawUploadUrl && dest.rawUploadResult && pipeAvailable()
           ? await source.rawDownload(file.sourceNodeId)
           : null;
-      if (raw) {
+      if (viaCloudflare && offset >= file.sizeBytes) {
+        pieces = (async function* (): AsyncGenerator<Piece> {})(); // nothing left to send: finalised below
+      } else if (viaCloudflare) {
+        const route = this.cloudflare;
+        if (!route) throw new ProviderError('unknown', 'The Cloudflare route is not set up here');
+        if (offset % 16 !== 0 || !source.rawDownload || !dest.rawUploadUrl || !dest.rawUploadResult) {
+          throw new ProviderError('unknown', 'Cloudflare carries only MEGA to Google Drive. Run this transfer on Google Cloud or Oracle Cloud.');
+        }
+        const src = await source.rawDownload(file.sourceNodeId);
+        const p = (pipe = new CloudflarePipe(
+          route,
+          { ...src, size: file.sizeBytes },
+          { start: offset, uploadUrl: dest.rawUploadUrl(session), md5: committedOffset === 0 },
+        ));
+        pieces = mapIter(timed(p.chunks(), pace.down), (c) => ({
+          offset: c.offset,
+          length: c.length,
+          put: async (skip: number) => dest.rawUploadResult!(await p.put(c.offset, c.length, skip)),
+          release: () => p.release(c.offset),
+        }));
+      } else if (raw) {
         const p = (pipe = new PipeClient(
           { ...raw, size: file.sizeBytes },
           { start: offset, uploadUrl: dest.rawUploadUrl!(session), md5: committedOffset === 0 },

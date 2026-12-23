@@ -29,6 +29,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       google: admin ? settings.google() : null,
       limits: admin ? settings.limits() : null,
       wake: admin ? { google: await ctx.wake.view('google') } : null,
+      cloudflare: admin ? await ctx.cloudflare.view() : null,
     };
   });
 
@@ -76,6 +77,25 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     try {
       const { view, status } = await ctx.wake.save('google', { ...b.data, key: b.data.key || undefined }, req.user.id);
       return { wake: view, status };
+    } catch (err) {
+      return bad(reply, (err as Error).message);
+    }
+  });
+
+  // The Cloudflare Worker that carries MEGA to Drive transfers on the Cloudflare route.
+  app.put('/settings/cloudflare', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({
+        url: z.string().trim().max(300),
+        /** Left out to keep the saved one. */
+        secret: z.string().trim().max(500).optional(),
+      })
+      .safeParse(req.body);
+    if (!b.success) return bad(reply, 'Enter the Worker address and its secret');
+    try {
+      const { view, message } = await ctx.cloudflare.save({ url: b.data.url, secret: b.data.secret || undefined }, req.user.id);
+      ctx.log.info('system', 'Cloudflare route saved', { by: req.user.id });
+      return { cloudflare: view, status: message };
     } catch (err) {
       return bad(reply, (err as Error).message);
     }

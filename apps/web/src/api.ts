@@ -118,6 +118,12 @@ export interface Settings {
   limits: { maxFiles: number; dailyCapGb: number; maxFilesAllowed: number } | null;
   /** Only for the super admin. The key itself never leaves the server. */
   wake: { google: WakeSettings | null } | null;
+  /** Only for the super admin. The secret itself never leaves the server. */
+  cloudflare: CloudflareSettings | null;
+}
+export interface CloudflareSettings {
+  url: string;
+  secretMask: string;
 }
 export interface WakeSettings {
   project: string;
@@ -229,6 +235,8 @@ export const api = {
     putJson('/settings/google', { clientId, clientSecret }).then((r) =>
       json<{ google: NonNullable<Settings['google']>; check: GoogleCheck }>(r),
     ),
+  saveCloudflare: (input: { url: string; secret?: string }) =>
+    putJson('/settings/cloudflare', input).then((r) => json<{ cloudflare: CloudflareSettings; status: string }>(r)),
   saveWake: (input: { project: string; zone: string; instance: string; key?: string }) =>
     putJson('/settings/wake/google', input).then((r) => json<{ wake: WakeSettings; status: string }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>

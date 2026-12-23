@@ -1,0 +1,13 @@
+name = "cloudcopy-transfer"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+# Each request moves one piece of at most 64 MiB. Decryption is Web Crypto, but the MD5
+# is JavaScript (Web Crypto has none), about half a second of CPU per piece, so the free
+# plan's 10 ms is not enough: the Workers Paid plan is needed. Its default of 30 seconds
+# of CPU a request is plenty, so no [limits] here (the free plan refuses that block).
+
+[observability]
+enabled = true

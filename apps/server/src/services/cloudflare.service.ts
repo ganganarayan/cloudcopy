@@ -1,0 +1,164 @@
+import { eq } from 'drizzle-orm';
+import { ProviderError, type ProviderErrorCode, type RawReply } from '@cloudcopy/provider-sdk';
+import type { AppConfig } from '../config.js';
+import type { Db } from '../db/client.js';
+import { settings } from '../db/schema.js';
+import { openSecret, sealSecret } from '../security/crypto.js';
+import { maskSecret } from './settings.service.js';
+
+const KEY = 'transfer.cloudflare';
+/** A health answer is trusted this long; asked at most this often. */
+const HEALTH_MS = 30_000;
+const HEALTH_TIMEOUT_MS = 10_000;
+/** One piece of at most 64 MiB: even slow, it is done well within this. */
+const CHUNK_TIMEOUT_MS = 10 * 60_000;
+
+interface Saved {
+  url: string;
+  /** AES-256-GCM sealed, base64. */
+  sealed: string;
+  mask: string;
+}
+
+export interface CloudflareView {
+  url: string;
+  secretMask: string;
+}
+
+/** The MD5 state that travels with each piece (see deploy/cloudflare/md5.mjs). */
+export interface Md5State {
+  h: number[];
+  n: number;
+}
+
+export interface ChunkJob {
+  url: string;
+  key: string;
+  nonce: string;
+  size: number;
+  offset: number;
+  length: number;
+  skip: number;
+  uploadUrl: string;
+  md5: Md5State | null;
+}
+
+export interface ChunkReply extends RawReply {
+  md5?: Md5State | null;
+  md5Hex?: string;
+}
+
+const CODES: ProviderErrorCode[] = ['network', 'server', 'rate_limited', 'quota_exceeded', 'not_found', 'unknown'];
+
+/**
+ * The Cloudflare route: a Cloudflare Worker that carries MEGA to Drive bytes, one piece
+ * per request (deploy/cloudflare). Its address and secret are set in Settings and stored
+ * here, the secret sealed. Changes work at once.
+ */
+export class CloudflareRoute {
+  private readonly secretKey: Buffer;
+  private cached: { at: number; value: { url: string; secret: string } | null } | null = null;
+  private health: { at: number; ok: boolean; message: string; pending?: Promise<void> } = { at: 0, ok: false, message: '' };
+
+  constructor(
+    config: AppConfig,
+    private readonly db: Db,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    this.secretKey = Buffer.from(config.CREDENTIALS_KEY, 'base64');
+  }
+
+  private async saved(): Promise<Saved | null> {
+    const [row] = await this.db.select({ value: settings.value }).from(settings).where(eq(settings.key, KEY));
+    return (row?.value as Saved | undefined) ?? null;
+  }
+
+  /** Read from the database at most once a minute, so a change made by the app reaches every process. */
+  async config(): Promise<{ url: string; secret: string } | null> {
+    if (this.cached && Date.now() - this.cached.at < 60_000) return this.cached.value;
+    const s = await this.saved();
+    const value = s ? { url: s.url, secret: openSecret(Buffer.from(s.sealed, 'base64'), this.secretKey).toString('utf8') } : null;
+    this.cached = { at: Date.now(), value };
+    return value;
+  }
+
+  async view(): Promise<CloudflareView | null> {
+    const s = await this.saved();
+    return s ? { url: s.url, secretMask: s.mask } : null;
+  }
+
+  /** Checks the Worker with the new values first: nothing is saved when it refuses. */
+  async save(input: { url: string; secret?: string }, by: string): Promise<{ view: CloudflareView; message: string }> {
+    const url = input.url.trim().replace(/\/+$/, '');
+    if (!/^https:\/\/[^\s/]+(\/[^\s]*)?$/.test(url)) throw new Error('Enter the Worker address, starting with https://');
+    const secret = input.secret?.trim() || (await this.config())?.secret;
+    if (!secret) throw new Error('Enter the secret');
+    const check = await this.check({ url, secret });
+    if (!check.ok) throw new Error(check.message);
+    const value: Saved = { url, sealed: sealSecret(secret, this.secretKey).toString('base64'), mask: maskSecret(secret) };
+    const changed = { value, updatedAt: new Date(), updatedBy: by };
+    await this.db.insert(settings).values({ key: KEY, ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
+    this.cached = null;
+    this.health = { at: Date.now(), ok: true, message: check.message };
+    return { view: (await this.view())!, message: check.message };
+  }
+
+  async check(cfg: { url: string; secret: string }): Promise<{ ok: boolean; message: string }> {
+    try {
+      const res = await this.fetchImpl(`${cfg.url}/health`, {
+        headers: { authorization: `Bearer ${cfg.secret}` },
+        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      });
+      if (res.status === 401) return { ok: false, message: 'The Worker refused the secret' };
+      if (!res.ok) return { ok: false, message: `The Worker answered ${res.status}` };
+      const body = (await res.json().catch(() => null)) as { engine?: string; version?: string; colo?: string } | null;
+      if (body?.engine !== 'cloudcopy-worker') return { ok: false, message: 'That address is not the Cloud Copy Worker' };
+      return { ok: true, message: `Connected: Worker ${body.version ?? ''}${body.colo ? `, at Cloudflare ${body.colo}` : ''}`.trim() };
+    } catch (err) {
+      return { ok: false, message: `The Worker did not answer: ${(err as Error).message}` };
+    }
+  }
+
+  /** Set up and answering. Asked at most every 30 seconds; the last answer is used meanwhile. */
+  async online(): Promise<boolean> {
+    const cfg = await this.config().catch(() => null);
+    if (!cfg) return false;
+    if (Date.now() - this.health.at > HEALTH_MS && !this.health.pending) {
+      this.health.pending = this.check(cfg).then((r) => {
+        this.health = { at: Date.now(), ok: r.ok, message: r.message };
+      });
+    }
+    if (this.health.at === 0) await this.health.pending;
+    return this.health.ok;
+  }
+
+  /** Ask the Worker to move one piece. Its errors come back as provider errors, as from the worker thread. */
+  async chunk(job: ChunkJob, signal?: AbortSignal): Promise<ChunkReply> {
+    const cfg = await this.config();
+    if (!cfg) throw new ProviderError('unknown', 'The Cloudflare route is not set up: enter the Worker address and secret in Settings');
+    const timeout = AbortSignal.timeout(CHUNK_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${cfg.url}/chunk`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${cfg.secret}`, 'content-type': 'application/json' },
+        body: JSON.stringify(job),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+    } catch (err) {
+      throw new ProviderError('network', `Cloudflare Worker not reached: ${(err as Error).message}`);
+    }
+    if (res.status === 401) throw new ProviderError('unknown', 'The Cloudflare Worker refused the secret. Check it in Settings.');
+    if (!res.ok) throw new ProviderError(res.status >= 500 ? 'server' : 'network', `The Cloudflare Worker answered ${res.status}`);
+    const body = (await res.json().catch(() => null)) as
+      | (ChunkReply & { ok: true })
+      | { ok: false; code: string; message: string; retryAfterMs: number | null }
+      | null;
+    if (!body) throw new ProviderError('server', 'The Cloudflare Worker sent no answer');
+    if (!body.ok) {
+      const code = CODES.includes(body.code as ProviderErrorCode) ? (body.code as ProviderErrorCode) : 'unknown';
+      throw new ProviderError(code, body.message, { retryAfterMs: body.retryAfterMs ?? undefined });
+    }
+    return body;
+  }
+}
