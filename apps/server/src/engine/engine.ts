@@ -169,6 +169,8 @@ export class TransferEngine {
   private readonly meters = new Map<string, { since: number; sent: { at: number; bytes: number }[] }>();
   /** jobId -> time spent downloading and uploading, not yet saved. */
   private readonly pace = new Map<string, { down: LegClock; up: LegClock; savedAt: number }>();
+  /** What this route measured of each job since it started on it, for the averages on its card. */
+  private readonly paceSum = new Map<string, { down: { bytes: number; ms: number }; up: { bytes: number; ms: number } }>();
   /** Jobs whose files are being listed here. */
   private readonly preparing = new Set<string>();
   private tidiedAt = Date.now();
@@ -426,25 +428,28 @@ export class TransferEngine {
   }
 
   /** What a job is doing right now: bytes per second, and how many files are on their way. */
-  live(jobId: string): { speedBps: number; activeFiles: number } {
+  live(jobId: string): Live[string] {
     if (this.role.kind === 'app') {
       // Added up: a transfer split by size is carried by several routes at once.
       const all = Object.values(this.liveByRoute(jobId));
       return { speedBps: all.reduce((a, j) => a + j.speedBps, 0), activeFiles: all.reduce((a, j) => a + j.activeFiles, 0) };
     }
     const activeFiles = [...this.active.values()].filter((e) => e.jobId === jobId).length;
+    const sum = this.paceSum.get(jobId);
+    const rate = (l?: { bytes: number; ms: number }) => (l && l.ms > 0 ? Math.round((l.bytes * 1000) / l.ms) : null);
+    const averages = { downloadBps: rate(sum?.down), uploadBps: rate(sum?.up) };
     const meter = this.meters.get(jobId);
-    if (!meter || activeFiles === 0) return { speedBps: 0, activeFiles };
+    if (!meter || activeFiles === 0) return { speedBps: 0, activeFiles, ...averages };
     const now = Date.now();
     meter.sent = meter.sent.filter((s) => now - s.at < SPEED_WINDOW_MS);
     const bytes = meter.sent.reduce((a, s) => a + s.bytes, 0);
     const span = Math.max(1000, Math.min(SPEED_WINDOW_MS, now - meter.since));
-    return { speedBps: Math.round((bytes * 1000) / span), activeFiles };
+    return { speedBps: Math.round((bytes * 1000) / span), activeFiles, ...averages };
   }
 
   /** In the app: what each route says of one job, for a transfer several of them carry. */
-  liveByRoute(jobId: string): Record<string, { speedBps: number; activeFiles: number }> {
-    const out: Record<string, { speedBps: number; activeFiles: number }> = {};
+  liveByRoute(jobId: string): Live {
+    const out: Live = {};
     for (const [server, r] of this.reported) {
       const job = r.jobs[jobId];
       if (job && Date.now() - r.at < LIVE_MS) out[server] = job;
@@ -476,6 +481,12 @@ export class TransferEngine {
     p.savedAt = Date.now();
     const [down, up] = [p.down.take(), p.up.take()];
     if (down.ms + up.ms + down.bytes + up.bytes === 0) return;
+    const sum = this.paceSum.get(jobId) ?? { down: { bytes: 0, ms: 0 }, up: { bytes: 0, ms: 0 } };
+    sum.down.bytes += down.bytes;
+    sum.down.ms += down.ms;
+    sum.up.bytes += up.bytes;
+    sum.up.ms += up.ms;
+    this.paceSum.set(jobId, sum);
     await this.db
       .update(jobs)
       .set({

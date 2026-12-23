@@ -297,6 +297,10 @@ function RouteCards({ routes }: { routes: RouteCard[] }) {
           <dl className="grid grid-cols-2 gap-x-3 gap-y-1 mt-2 tabular-nums">
             <dt className="text-slate-400">Speed</dt>
             <dd>{r.speedBps > 0 ? formatSpeed(r.speedBps)[0] : '-'}</dd>
+            <dt className="text-slate-400">Average download</dt>
+            <dd>{r.downloadBps ? formatSpeed(r.downloadBps)[0] : '-'}</dd>
+            <dt className="text-slate-400">Average upload</dt>
+            <dd>{r.uploadBps ? formatSpeed(r.uploadBps)[0] : '-'}</dd>
             <dt className="text-slate-400">On their way</dt>
             <dd>{r.activeFiles}</dd>
             <dt className="text-slate-400">Files copied</dt>

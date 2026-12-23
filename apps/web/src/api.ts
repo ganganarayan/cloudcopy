@@ -66,6 +66,8 @@ export interface RouteCard {
   label: string;
   state: 'Running' | 'Daily limit' | 'Paused' | 'Waiting' | 'Done' | 'Listing files';
   speedBps: number;
+  downloadBps: number | null;
+  uploadBps: number | null;
   activeFiles: number;
   completedFiles: number;
   failedFiles: number;

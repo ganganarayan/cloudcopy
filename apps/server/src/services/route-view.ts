@@ -19,6 +19,9 @@ export interface RouteCard {
   label: string;
   state: RouteState;
   speedBps: number;
+  /** Averages of this route on this transfer since it started on it; null before any. */
+  downloadBps: number | null;
+  uploadBps: number | null;
   activeFiles: number;
   completedFiles: number;
   failedFiles: number;
@@ -37,7 +40,7 @@ export function routeCards(input: {
   jobState: string;
   cloudflareTakesPart: boolean;
   counts: RouteCount[];
-  live: Partial<Record<string, { speedBps: number; activeFiles: number }>>;
+  live: Partial<Record<string, { speedBps: number; activeFiles: number; downloadBps?: number | null; uploadBps?: number | null }>>;
   limitUntil: string | null;
 }): RouteCard[] {
   const routes = SPLIT_ROUTES.filter((r) => r !== 'cloudflare' || input.cloudflareTakesPart);
@@ -58,6 +61,8 @@ export function routeCards(input: {
       label: SERVER_LABELS[route],
       state,
       speedBps: activeFiles > 0 ? (live?.speedBps ?? 0) : 0,
+      downloadBps: live?.downloadBps ?? null,
+      uploadBps: live?.uploadBps ?? null,
       activeFiles,
       completedFiles: c?.completedFiles ?? 0,
       failedFiles: c?.failedFiles ?? 0,

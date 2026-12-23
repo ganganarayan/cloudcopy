@@ -18,7 +18,8 @@ export type WorkSignal =
   | { op: 'settings' }
   | { op: 'forget'; accountId: string };
 
-export type Live = Record<string, { speedBps: number; activeFiles: number }>;
+/** Averages since this route started on the job: bytes per second of reading and of writing, null before any. */
+export type Live = Record<string, { speedBps: number; activeFiles: number; downloadBps?: number | null; uploadBps?: number | null }>;
 
 /** Transfer servers to app. */
 export type NewsSignal =
