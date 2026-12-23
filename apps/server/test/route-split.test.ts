@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import EmbeddedPostgres from 'embedded-postgres';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { loadConfig } from '../src/config.js';
 import { createDb, type DbHandle } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
@@ -14,7 +14,7 @@ import { TransferEngine } from '../src/engine/engine.js';
 import { bandOf, inBand, nearness, type RouteBands, type SplitRoute } from '../src/engine/route-bands.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
-import { cfChecksum, CF_FREE_MD5_MAX } from '../src/services/cloudflare.service.js';
+import { cfChecksum, CF_CPU_ERROR, CF_FREE_MD5_MAX } from '../src/services/cloudflare.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { LogService } from '../src/services/log.service.js';
 import { routeCards } from '../src/services/route-view.js';
@@ -157,6 +157,16 @@ describe('claiming a transfer split by size', () => {
     expect(await claim('google')).toEqual([5000, 8000]);
     const rows = await handle.db.select({ size: jobFiles.sizeBytes, by: jobFiles.carriedBy }).from(jobFiles).where(eq(jobFiles.jobId, id));
     expect(Object.fromEntries(rows.map((r) => [r.size, r.by]))).toEqual({ 10: 'cloudflare', 50: 'cloudflare', 300: 'oracle', 900: 'oracle', 5000: 'google', 8000: 'google' });
+  });
+
+  it('gives Oracle a small file Cloudflare ran out of processor time on', async () => {
+    const id = await split([10, 50]);
+    await handle.db
+      .update(jobFiles)
+      .set({ error: CF_CPU_ERROR })
+      .where(and(eq(jobFiles.jobId, id), eq(jobFiles.sizeBytes, 50)));
+    expect(await claim('cloudflare')).toEqual([10]);
+    expect(await claim('oracle')).toEqual([50]);
   });
 
   it('takes the nearest sizes once its own band is empty', async () => {

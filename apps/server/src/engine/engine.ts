@@ -24,7 +24,7 @@ import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
 import { PipeClient, pipeAvailable } from './pipe.js';
 import { CloudflarePipe } from './cloudflare-pipe.js';
-import { CF_PIECE_FOR, cfChecksum, type CloudflareRoute } from '../services/cloudflare.service.js';
+import { CF_CPU_ERROR, CF_PIECE_FOR, cfChecksum, type CloudflareRoute } from '../services/cloudflare.service.js';
 import { QUICK, fetchWhole } from './quick.js';
 
 /** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
@@ -954,7 +954,14 @@ export class TransferEngine {
           ? sql`AND (j.server = 'cloudflare' OR (j.server = ${SPLIT} AND ${cf}))`
           : sql`AND j.server IN (${route}, ${SPLIT})`;
     // The band is checked on the oldest job's files only after it is picked, from pick.split and pick.cf.
-    const bandOk = (col: SQL, sp: SQL, c: SQL) => (route === null || near ? sql`` : bandSql(route, bands, col, sp, c));
+    // Files Cloudflare ran out of processor time on, handed to Oracle (handOffFromCloudflare).
+    const cpuHit = (row: SQL) => sql`COALESCE(${row}.error LIKE ${CF_CPU_ERROR + '%'}, false)`;
+    const bandOk = (col: SQL, sp: SQL, c: SQL, row: SQL) => {
+      if (route === 'cloudflare') return sql`${near ? sql`` : bandSql(route, bands, col, sp, c)} AND NOT (${sp} AND ${cpuHit(row)})`;
+      if (route === null || near) return sql``;
+      if (route === 'oracle') return sql`AND ((TRUE ${bandSql(route, bands, col, sp, c)}) OR (${sp} AND ${cpuHit(row)}))`;
+      return bandSql(route, bands, col, sp, c);
+    };
     const order =
       near && route !== null
         ? nearSql(route, bands, sql`jf.size_bytes`, sql`pick.cf`)
@@ -989,7 +996,7 @@ export class TransferEngine {
             WHERE p.job_id = j.id AND p.state = 'pending' AND p.paused = false
               AND p.size_bytes <= ${cap}::bigint - u.used
               ${sizeOk(sql`p.size_bytes`)}
-              ${bandOk(sql`p.size_bytes`, split, cf)}
+              ${bandOk(sql`p.size_bytes`, split, cf, sql`p`)}
           )
         ORDER BY j.created_at
         LIMIT 1
@@ -1005,7 +1012,7 @@ export class TransferEngine {
           AND jf.state = 'pending' AND jf.paused = false
           AND jf.size_bytes <= pick.room
           ${sizeOk(sql`jf.size_bytes`)}
-          ${bandOk(sql`jf.size_bytes`, sql`pick.split`, sql`pick.cf`)}
+          ${bandOk(sql`jf.size_bytes`, sql`pick.split`, sql`pick.cf`, sql`jf`)}
         -- Big places take the largest files first: that is where the bytes are, and
         -- mid-size files mostly wait on per-file round trips. Others go in path order.
         ORDER BY ${order}
@@ -1241,6 +1248,7 @@ export class TransferEngine {
         return;
       }
       if (await this.hitUploadLimit(file, job, err)) return;
+      if (await this.handOffFromCloudflare(file, err)) return;
       await this.handleFileError(file, job.userId, err, progressed);
     } finally {
       stream?.destroy(); // also ends a chunk that was being read ahead
@@ -1447,6 +1455,26 @@ export class TransferEngine {
       { jobId: job.id },
     );
     await this.notifyCap(job.id, job.userId, job.destAccountId, resetAt);
+    return true;
+  }
+
+  /**
+   * Cloudflare's free plan stopped the Worker for processor time. Trying the same file there
+   * again mostly fails the same way, so in a transfer split between the routes it goes back in
+   * line for Oracle (see cpuHit in the claim), without using up an attempt.
+   */
+  private async handOffFromCloudflare(file: ClaimedFile, err: unknown): Promise<boolean> {
+    if (this.role.kind !== 'server' || this.role.name !== 'cloudflare') return false;
+    const message = (err as Error)?.message ?? '';
+    if (!message.startsWith(CF_CPU_ERROR)) return false;
+    const res = await this.db.execute(sql`
+      UPDATE job_files SET state = 'pending', claimed_by = NULL, error = ${message},
+        attempt = GREATEST(0, attempt - 1), updated_at = now()
+      WHERE id = ${file.id} AND job_id IN (SELECT id FROM jobs WHERE server = ${SPLIT})
+      RETURNING id
+    `);
+    if (res.rows.length === 0) return false;
+    this.log.info('engine', 'Cloudflare ran out of processor time on a file: Oracle takes it', { file: file.sourcePath }, { jobId: file.jobId });
     return true;
   }
 

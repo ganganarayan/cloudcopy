@@ -18,6 +18,9 @@ const CHUNK_TIMEOUT_MS = 10 * 60_000;
  * small and the Worker checks only small files by MD5 (the others by size; a move keeps their original).
  * paid: Workers Paid, large pieces with the MD5 checked end to end.
  */
+/** How a file Cloudflare ran out of processor time on is marked: the engine hands it to Oracle. */
+export const CF_CPU_ERROR = 'Cloudflare stopped the Worker: it used more processor time than the plan allows';
+
 export type CloudflarePlan = 'free' | 'paid';
 export const CF_PIECE_FOR: Record<CloudflarePlan, number> = { free: 4 * 1024 * 1024, paid: 64 * 1024 * 1024 };
 /**
@@ -187,7 +190,7 @@ export class CloudflareRoute {
       const text = await res.text().catch(() => '');
       // Cloudflare's own page when the Worker ran out of processor time (error 1102).
       if (/1102|exceeded (its )?(resource|cpu)/i.test(text)) {
-        throw new ProviderError('server', 'Cloudflare stopped the Worker: it used more processor time than the plan allows');
+        throw new ProviderError('server', CF_CPU_ERROR);
       }
       throw new ProviderError(res.status >= 500 ? 'server' : 'network', `The Cloudflare Worker answered ${res.status}`);
     }
