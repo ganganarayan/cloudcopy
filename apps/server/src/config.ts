@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { MACHINES } from './services/transfer-servers.service.js';
+import { DEFAULT_BANDS, type RouteBands } from './engine/route-bands.js';
 
 /** Drive resumable uploads require chunk sizes in multiples of 256 KiB. */
 export const CHUNK_SIZE_MULTIPLE = 262_144;
@@ -65,6 +66,8 @@ export interface AppConfig extends z.infer<typeof envSchema> {
     clamped: boolean;
     /** Per-destination-account daily upload cap in bytes. */
     destDailyCapBytes: number;
+    /** Where a transfer split by size ("All three") divides its files between the routes. Settings can change it. */
+    bands: RouteBands;
   };
 }
 
@@ -96,6 +99,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       memoryBudgetMb: parsed.ENGINE_MEMORY_BUDGET_MB,
       clamped,
       destDailyCapBytes: Math.round(parsed.ENGINE_DEST_DAILY_CAP_GB * 1_000_000_000),
+      bands: { ...DEFAULT_BANDS },
     },
   };
 }

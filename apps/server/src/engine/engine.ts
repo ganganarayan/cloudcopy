@@ -13,7 +13,8 @@ import type { Metrics } from '../observability/metrics.js';
 import { ProviderRegistry, type AccountRow, type IProviderRegistry } from '../providers/registry.js';
 import type { ProgressBus } from '../realtime/bus.js';
 import type { Live, WorkSignal } from '../realtime/signals.js';
-import type { TransferServer } from '../services/transfer-servers.service.js';
+import type { RunChoice, TransferServer } from '../services/transfer-servers.service.js';
+import { bandSql, nearSql, SPLIT } from './route-bands.js';
 import { withRetry } from './retry.js';
 import { scanSelection, type ScannedFile, type SelectionEntry } from './scan.js';
 import { parseTransferOptions, type TransferOptions } from './options.js';
@@ -23,7 +24,7 @@ import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
 import { PipeClient, pipeAvailable } from './pipe.js';
 import { CloudflarePipe } from './cloudflare-pipe.js';
-import { CF_PIECE_FOR, type CloudflareRoute } from '../services/cloudflare.service.js';
+import { CF_PIECE_FOR, cfChecksum, type CloudflareRoute } from '../services/cloudflare.service.js';
 import { QUICK, fetchWhole } from './quick.js';
 
 /** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
@@ -85,7 +86,9 @@ export interface CreateJobInput {
   destFolderPath?: string;
   mode?: JobMode;
   options?: Record<string, unknown>;
-  server?: TransferServer;
+  server?: RunChoice;
+  /** For a transfer split by size: the machine that lists its files. */
+  planner?: TransferServer;
 }
 
 /**
@@ -178,6 +181,15 @@ export class TransferEngine {
   /** The Cloudflare Worker that carries the bytes of transfers marked 'cloudflare'. Set at start-up. */
   cloudflare?: CloudflareRoute;
 
+  /**
+   * Files at once here, instead of the number in Settings. The Cloudflare route sets it: the
+   * Worker moves the bytes, this process only gives instructions, so many files cost little.
+   */
+  filesAtOnce?: number;
+  private get maxFiles(): number {
+    return this.filesAtOnce ?? this.config.engine.maxFiles;
+  }
+
   constructor(
     private readonly config: AppConfig,
     private readonly db: Db,
@@ -189,7 +201,7 @@ export class TransferEngine {
     private readonly role: EngineRole = { kind: 'all' },
   ) {
     this.registry = registry ?? new ProviderRegistry(config);
-    this.limit = pLimit(config.engine.maxFiles);
+    this.limit = pLimit(config.engine.maxFiles); // set again before each claim
   }
 
   getRegistry(): IProviderRegistry {
@@ -205,9 +217,27 @@ export class TransferEngine {
     if (this.role.kind === 'app') this.role.tell(signal);
   }
 
-  /** The jobs this process is responsible for. Undefined: all of them. */
+  /**
+   * The jobs this process looks after (lists their files, finishes them). Undefined: all of
+   * them. A transfer split by size is looked after by its planner and carried by every route.
+   */
   private get mine() {
-    return this.role.kind === 'server' ? eq(jobs.server, this.role.name) : undefined;
+    return this.role.kind === 'server' ? or(eq(jobs.server, this.role.name), eq(jobs.planner, this.role.name)) : undefined;
+  }
+
+  /**
+   * Files this process may have left half done: those of its own jobs, and of a split
+   * transfer only the ones it took itself, so it never puts back another route's work.
+   */
+  private get myFiles() {
+    if (this.role.kind !== 'server') return undefined;
+    return or(
+      inArray(jobFiles.jobId, this.db.select({ id: jobs.id }).from(jobs).where(eq(jobs.server, this.role.name))),
+      and(
+        eq(jobFiles.carriedBy, this.role.name),
+        inArray(jobFiles.jobId, this.db.select({ id: jobs.id }).from(jobs).where(eq(jobs.server, SPLIT))),
+      ),
+    );
   }
 
   /** A message from the app to this transfer server. */
@@ -217,7 +247,9 @@ export class TransferEngine {
     else if (s.op === 'forget') this.registry.invalidate(s.accountId);
     else if (s.op === 'date') {
       void this.getJob(s.jobId)
-        .then((job) => (job && this.role.kind === 'server' && job.server === this.role.name ? this.dateFolders(s.jobId) : undefined))
+        .then((job) =>
+          job && this.role.kind === 'server' && (job.server === this.role.name || job.planner === this.role.name) ? this.dateFolders(s.jobId) : undefined,
+        )
         .catch(() => {}); // done at the next start
     }
   }
@@ -281,7 +313,7 @@ export class TransferEngine {
       .where(
         and(
           inArray(jobFiles.state, ['downloading', 'uploading']),
-          inArray(jobFiles.jobId, this.db.select({ id: jobs.id }).from(jobs).where(this.mine)),
+          this.myFiles,
           this.active.size > 0 ? notInArray(jobFiles.id, [...this.active.keys()]) : undefined,
           sql`${jobFiles.claimHeartbeatAt} < now() - interval '2 minutes'`, // not one that is being claimed right now
         ),
@@ -304,7 +336,7 @@ export class TransferEngine {
     this.poll = setInterval(() => void this.look(), POLL_INTERVAL_MS);
     this.poll.unref();
     void this.pump();
-    this.log.info('engine', 'engine started', { workerId: this.workerId, maxFiles: this.config.engine.maxFiles });
+    this.log.info('engine', 'engine started', { workerId: this.workerId, maxFiles: this.maxFiles });
     await this.events.append('WorkerStarted', { workerId: this.workerId });
   }
 
@@ -326,7 +358,7 @@ export class TransferEngine {
       .where(
         and(
           inArray(jobFiles.state, ['downloading', 'uploading']),
-          this.mine && inArray(jobFiles.jobId, this.db.select({ id: jobs.id }).from(jobs).where(this.mine)),
+          this.myFiles,
         ),
       )
       .returning({ id: jobFiles.id });
@@ -363,6 +395,7 @@ export class TransferEngine {
         userId: input.userId,
         name: input.name,
         server: input.server,
+        planner: input.server === SPLIT ? input.planner : null,
         sourceAccountId: input.sourceAccountId,
         destAccountId: input.destAccountId,
         sourceSelection: input.sourceSelection,
@@ -395,11 +428,9 @@ export class TransferEngine {
   /** What a job is doing right now: bytes per second, and how many files are on their way. */
   live(jobId: string): { speedBps: number; activeFiles: number } {
     if (this.role.kind === 'app') {
-      for (const r of this.reported.values()) {
-        const job = r.jobs[jobId];
-        if (job && Date.now() - r.at < LIVE_MS) return job;
-      }
-      return { speedBps: 0, activeFiles: 0 };
+      // Added up: a transfer split by size is carried by several routes at once.
+      const all = Object.values(this.liveByRoute(jobId));
+      return { speedBps: all.reduce((a, j) => a + j.speedBps, 0), activeFiles: all.reduce((a, j) => a + j.activeFiles, 0) };
     }
     const activeFiles = [...this.active.values()].filter((e) => e.jobId === jobId).length;
     const meter = this.meters.get(jobId);
@@ -409,6 +440,16 @@ export class TransferEngine {
     const bytes = meter.sent.reduce((a, s) => a + s.bytes, 0);
     const span = Math.max(1000, Math.min(SPEED_WINDOW_MS, now - meter.since));
     return { speedBps: Math.round((bytes * 1000) / span), activeFiles };
+  }
+
+  /** In the app: what each route says of one job, for a transfer several of them carry. */
+  liveByRoute(jobId: string): Record<string, { speedBps: number; activeFiles: number }> {
+    const out: Record<string, { speedBps: number; activeFiles: number }> = {};
+    for (const [server, r] of this.reported) {
+      const job = r.jobs[jobId];
+      if (job && Date.now() - r.at < LIVE_MS) out[server] = job;
+    }
+    return out;
   }
 
   /** The same for every job with files on their way, to send to the app. */
@@ -827,11 +868,11 @@ export class TransferEngine {
         )
         .catch(() => undefined);
     }
-    this.limit.concurrency = this.config.engine.maxFiles; // can be changed in Settings
+    this.limit.concurrency = this.maxFiles; // can be changed in Settings
     while (this.running && Date.now() >= this.holdUntil) {
       // The places set in Settings take any file; the extra places only small ones,
       // which need little memory and spend their time waiting on requests.
-      const big = this.config.engine.maxFiles - (this.active.size - this.small);
+      const big = this.maxFiles - (this.active.size - this.small);
       const small = Date.now() >= this.smallIdleUntil ? QUICK.laneFiles - this.small : 0;
       let started = 0;
       if (big > 0) {
@@ -878,43 +919,79 @@ export class TransferEngine {
     return files.length;
   }
 
-  /** Up to `n` waiting files: at most `atMost` bytes each, or over `over` bytes, when given. */
+  /**
+   * Up to `n` waiting files: at most `atMost` bytes each, or over `over` bytes, when given.
+   * Of a transfer split by size a route first takes the files of its own band; with none
+   * left anywhere it takes the nearest sizes there are, rather than stand idle (not in the
+   * small-file places, which are for small files only).
+   */
   private async claimNextFiles(n: number, size: { atMost?: number; over?: number }): Promise<ClaimedFile[]> {
+    const own = await this.claimQuery(n, size, false);
+    if (own.length > 0 || this.role.kind !== 'server' || size.atMost !== undefined || size.over !== undefined) return own;
+    return this.claimQuery(n, size, true);
+  }
+
+  private async claimQuery(n: number, size: { atMost?: number; over?: number }, near: boolean): Promise<ClaimedFile[]> {
     const sizeOk = (col: SQL) =>
       size.atMost !== undefined
         ? sql`AND ${col} <= ${size.atMost}`
         : size.over !== undefined
           ? sql`AND ${col} > ${size.over}`
           : sql``;
+    const route = this.role.kind === 'server' ? this.role.name : null;
+    const bands = this.config.engine.bands;
+    // Of the transfer: split by size between the routes, and Cloudflare taking part in it.
+    const split = sql`(j.server = ${SPLIT})`;
+    const cf = sql`(sa.provider_id = 'mega' AND pa.provider_id = 'gdrive')`;
+    const routeOk =
+      route === null
+        ? sql``
+        : route === 'cloudflare'
+          ? sql`AND (j.server = 'cloudflare' OR (j.server = ${SPLIT} AND ${cf}))`
+          : sql`AND j.server IN (${route}, ${SPLIT})`;
+    // The band is checked on the oldest job's files only after it is picked, from pick.split and pick.cf.
+    const bandOk = (col: SQL, sp: SQL, c: SQL) => (route === null || near ? sql`` : bandSql(route, bands, col, sp, c));
+    const order =
+      near && route !== null
+        ? nearSql(route, bands, sql`jf.size_bytes`, sql`pick.cf`)
+        : size.over !== undefined
+          ? sql`jf.size_bytes DESC`
+          : sql`jf.source_path`;
     const res = await this.db.execute(sql`
+      WITH pick AS (
+        -- The oldest running job with a file to give.
+        SELECT j.id, ${split} AS split, ${cf} AS cf FROM jobs j
+        JOIN provider_accounts pa ON pa.id = j.dest_account_id
+        JOIN provider_accounts sa ON sa.id = j.source_account_id
+        WHERE j.state = 'running'
+          ${routeOk}
+          ${near ? sql`AND j.server = ${SPLIT}` : sql``}
+          AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
+               OR pa.uploaded_24h_reset_at IS NULL
+               OR pa.uploaded_24h_reset_at <= now())
+          AND EXISTS (
+            SELECT 1 FROM job_files p
+            WHERE p.job_id = j.id AND p.state = 'pending' AND p.paused = false
+              ${sizeOk(sql`p.size_bytes`)}
+              ${bandOk(sql`p.size_bytes`, split, cf)}
+          )
+        ORDER BY j.created_at
+        LIMIT 1
+      )
       UPDATE job_files SET
         state = 'downloading', claimed_by = ${this.workerId}, claim_heartbeat_at = now(),
-        attempt = attempt + 1, started_at = COALESCE(started_at, now()), updated_at = now()
+        carried_by = ${route}, attempt = attempt + 1, started_at = COALESCE(started_at, now()), updated_at = now()
       WHERE id IN (
-        SELECT jf.id FROM job_files jf
-        -- The oldest running job with a file to give; then its files in order, read
-        -- straight from idx_jf_claim instead of sorting every waiting file.
-        WHERE jf.job_id = (
-            SELECT j.id FROM jobs j
-            JOIN provider_accounts pa ON pa.id = j.dest_account_id
-            WHERE j.state = 'running'
-              ${this.role.kind === 'server' ? sql`AND j.server = ${this.role.name}` : sql``}
-              AND (pa.uploaded_24h < ${this.config.engine.destDailyCapBytes}
-                   OR pa.uploaded_24h_reset_at IS NULL
-                   OR pa.uploaded_24h_reset_at <= now())
-              AND EXISTS (
-                SELECT 1 FROM job_files p
-                WHERE p.job_id = j.id AND p.state = 'pending' AND p.paused = false
-                  ${sizeOk(sql`p.size_bytes`)}
-              )
-            ORDER BY j.created_at
-            LIMIT 1
-          )
+        -- Its files in order, read straight from idx_jf_claim (or idx_jf_claim_size)
+        -- instead of sorting every waiting file.
+        SELECT jf.id FROM job_files jf, pick
+        WHERE jf.job_id = pick.id
           AND jf.state = 'pending' AND jf.paused = false
           ${sizeOk(sql`jf.size_bytes`)}
+          ${bandOk(sql`jf.size_bytes`, sql`pick.split`, sql`pick.cf`)}
         -- Big places take the largest files first: that is where the bytes are, and
         -- mid-size files mostly wait on per-file round trips. Others go in path order.
-        ORDER BY ${size.over !== undefined ? sql`jf.size_bytes DESC` : sql`jf.source_path`}
+        ORDER BY ${order}
         LIMIT ${n}
         -- Only the file rows: locking the job and account rows too would make a claim
         -- skip everything while a finished file is counted against the account.
@@ -950,7 +1027,7 @@ export class TransferEngine {
     let stream: Readable | undefined;
     let pipe: PipeClient | CloudflarePipe | undefined;
     // On the Cloudflare route the bytes go only through the Worker, never through this process.
-    const viaCloudflare = job.server === 'cloudflare';
+    const viaCloudflare = job.server === 'cloudflare' || (this.role.kind === 'server' && this.role.name === 'cloudflare');
     try {
       const [source, dest] = await Promise.all([
         this.connectAccount(job.sourceAccountId),
@@ -1006,12 +1083,12 @@ export class TransferEngine {
           throw new ProviderError('unknown', 'Cloudflare carries only MEGA to Google Drive. Run this transfer on Google Cloud or Oracle Cloud.');
         }
         const src = await source.rawDownload(file.sourceNodeId);
-        // On the free plan the Worker has too little processor time for a checksum.
+        // On the free plan the Worker has processor time for the checksum of a small file only.
         const plan = (await route.config())?.plan ?? 'free';
         const p = (pipe = new CloudflarePipe(
           route,
           { ...src, size: file.sizeBytes },
-          { start: offset, uploadUrl: dest.rawUploadUrl(session), md5: plan === 'paid' && committedOffset === 0, piece: CF_PIECE_FOR[plan] },
+          { start: offset, uploadUrl: dest.rawUploadUrl(session), md5: cfChecksum(plan, file.sizeBytes, committedOffset), piece: CF_PIECE_FOR[plan] },
         ));
         pieces = mapIter(timed(p.chunks(), pace.down), (c) => ({
           offset: c.offset,
@@ -1372,7 +1449,7 @@ export class TransferEngine {
   ): Promise<void> {
     if (opts.operation !== 'move') return;
     if (!checksumMatched) {
-      this.log.warn('engine', 'move: source kept, the copy could not be checked by checksum (interrupted upload)', { path: file.sourcePath }, { jobId: file.jobId, jobFileId: file.id });
+      this.log.warn('engine', 'move: source kept, the copy was checked by size only (resumed, or carried without a checksum)', { path: file.sourcePath }, { jobId: file.jobId, jobFileId: file.id });
       return;
     }
     try {

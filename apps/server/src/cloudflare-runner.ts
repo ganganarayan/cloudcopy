@@ -1,6 +1,7 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import type { Db } from './db/client.js';
 import { jobs } from './db/schema.js';
+import { SPLIT } from './engine/route-bands.js';
 import type { LogService } from './services/log.service.js';
 import { ACTIVE_JOB_STATES } from './services/server-wake.service.js';
 
@@ -10,6 +11,11 @@ const ENSURE_EVERY_MS = 30_000;
 const CHECK_EVERY_MS = 60_000;
 /** Stops after this many looks in a row with nothing left. */
 const IDLE_LOOKS = 3;
+/**
+ * Files at once on the Cloudflare route, instead of the number in Settings: the Worker moves
+ * the bytes and this side only gives instructions, so small files can go many at a time.
+ */
+export const CLOUDFLARE_FILES_AT_ONCE = 24;
 
 /**
  * Carries out the plans of Cloudflare transfers in the app's own process: the Worker moves
@@ -34,7 +40,21 @@ export class CloudflareRunner {
     const rows = await this.db
       .select({ id: jobs.id })
       .from(jobs)
-      .where(and(eq(jobs.server, 'cloudflare'), inArray(jobs.state, [...ACTIVE_JOB_STATES])))
+      .where(
+        and(
+          inArray(jobs.state, [...ACTIVE_JOB_STATES]),
+          or(
+            eq(jobs.server, 'cloudflare'),
+            // Split by size: Cloudflare takes part only from MEGA to Google Drive.
+            and(
+              eq(jobs.server, SPLIT),
+              sql`EXISTS (SELECT 1 FROM provider_accounts sa, provider_accounts pa
+                          WHERE sa.id = ${jobs.sourceAccountId} AND sa.provider_id = 'mega'
+                            AND pa.id = ${jobs.destAccountId} AND pa.provider_id = 'gdrive')`,
+            ),
+          ),
+        ),
+      )
       .limit(1);
     return rows.length > 0;
   }
@@ -57,7 +77,7 @@ export class CloudflareRunner {
       });
   }
 
-  /** Started from a request that just created or resumed a Cloudflare transfer. */
+  /** Started from a request that just created or resumed a transfer Cloudflare carries (or helps carry). */
   now(): void {
     this.lookedAt = 0;
     this.ensure();

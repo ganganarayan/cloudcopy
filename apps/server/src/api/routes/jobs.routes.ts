@@ -1,10 +1,12 @@
 import type { FastifyInstance } from 'fastify';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppContext } from '../server.js';
 import { jobFiles, jobs, providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
-import { SERVER_LABELS, TRANSFER_SERVERS, TransferServers, type TransferServer } from '../../services/transfer-servers.service.js';
+import { cloudflarePair, RUN_CHOICES, TransferServers } from '../../services/transfer-servers.service.js';
+import { routeCards, type RouteCard } from '../../services/route-view.js';
+import { SPLIT } from '../../engine/route-bands.js';
 
 const selectionEntry = z.object({
   nodeId: z.string(),
@@ -22,13 +24,19 @@ const createJobBody = z.object({
   mode: z.enum(['copy', 'mirror', 'incremental', 'update_only']).optional(),
   options: transferOptionsSchema.optional(),
   /** Left out: the one the user has chosen in the app. */
-  server: z.enum(TRANSFER_SERVERS).optional(),
+  server: z.enum(RUN_CHOICES).optional(),
 });
 
 const notFound = { statusCode: 404, error: 'NotFound', message: 'job not found' };
 
 export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
   const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake, ctx.cloudflare);
+
+  /** A transfer was started or goes on: turn on what carries it. One split by size needs every route. */
+  function wakeFor(server: string): void {
+    if (server === 'auto' || server === 'google') ctx.wake.nudge('google');
+    if (server === 'auto' || server === 'cloudflare') ctx.cloudflareRunner?.now();
+  }
 
   async function ownJob(userId: string, id: string) {
     const rows = await ctx.db
@@ -49,26 +57,13 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
     if (owned.length !== wanted.length) {
       return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'account not found' });
     }
-    const server = body.server ?? (await servers.selected(req.user.id));
+    const choice = body.server ?? (await servers.selected(req.user.id));
     const kindOf = (id: string) => owned.find((o) => o.id === id)?.providerId;
-    if (server === 'cloudflare' && (kindOf(body.sourceAccountId) !== 'mega' || kindOf(body.destAccountId) !== 'gdrive')) {
-      return reply.status(409).send({
-        statusCode: 409,
-        error: 'Conflict',
-        message: 'Cloudflare carries only MEGA to Google Drive. Choose Google Cloud or Oracle Cloud under "Run transfers on" for this one.',
-      });
-    }
-    // A sleeping server is turned on: the transfer waits in line until it is up.
-    if (!(await servers.list()).some((s) => s.kind === server && (s.online || s.wakes))) {
-      return reply.status(409).send({
-        statusCode: 409,
-        error: 'Conflict',
-        message: `${SERVER_LABELS[server]} is not connected right now. Choose the other server under "Run transfers on", or try again in a minute.`,
-      });
-    }
-    const id = await ctx.engine.createJob({ userId: req.user.id, ...body, server });
-    ctx.wake.nudge(server);
-    if (server === 'cloudflare') ctx.cloudflareRunner?.now();
+    const placed = await servers.place(choice, { from: kindOf(body.sourceAccountId), to: kindOf(body.destAccountId) });
+    if ('refused' in placed) return reply.status(409).send({ statusCode: 409, error: 'Conflict', message: placed.refused });
+    const { server, planner } = placed;
+    const id = await ctx.engine.createJob({ userId: req.user.id, ...body, server, planner });
+    wakeFor(server);
     return reply.status(201).send({ id });
   });
 
@@ -88,15 +83,56 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       .groupBy(jobFiles.jobId);
     const conflicts = new Map(waiting.map((w) => [w.jobId, w.n]));
     const limits = await limitedUntil(rows.map((j) => j.destAccountId));
+    const routes = await routesOf(rows.filter((j) => j.server === SPLIT), limits);
     return {
       jobs: rows.map((j) => ({
         ...jobSummary(j),
         ...ctx.engine.live(j.id),
         conflicts: conflicts.get(j.id) ?? 0,
         limitUntil: limits.get(j.destAccountId) ?? null,
+        ...(routes.get(j.id) ?? {}),
       })),
     };
   });
+
+  /** Of each transfer split by size: one card per route, from the files each route took. */
+  async function routesOf(split: (typeof jobs.$inferSelect)[], limits: Map<string, string>) {
+    const out = new Map<string, { routes: RouteCard[]; cloudflareTakesPart: boolean }>();
+    if (split.length === 0) return out;
+    const ids = split.map((j) => j.id);
+    const counts = await ctx.db
+      .select({
+        jobId: jobFiles.jobId,
+        route: jobFiles.carriedBy,
+        completedFiles: sql<number>`count(*) FILTER (WHERE ${jobFiles.state} = 'completed')::int`,
+        failedFiles: sql<number>`count(*) FILTER (WHERE ${jobFiles.state} = 'failed')::int`,
+        activeFiles: sql<number>`count(*) FILTER (WHERE ${jobFiles.state} IN ('downloading', 'uploading', 'verifying'))::int`,
+        transferredBytes: sql<number>`COALESCE(sum(CASE WHEN ${jobFiles.state} = 'completed' THEN ${jobFiles.sizeBytes} ELSE ${jobFiles.committedOffset} END), 0)::float8`,
+      })
+      .from(jobFiles)
+      .where(and(inArray(jobFiles.jobId, ids), isNotNull(jobFiles.carriedBy)))
+      .groupBy(jobFiles.jobId, jobFiles.carriedBy);
+    const accountIds = [...new Set(split.flatMap((j) => [j.sourceAccountId, j.destAccountId]))];
+    const kinds = new Map(
+      (await ctx.db.select({ id: providerAccounts.id, kind: providerAccounts.providerId }).from(providerAccounts).where(inArray(providerAccounts.id, accountIds))).map(
+        (a) => [a.id, a.kind],
+      ),
+    );
+    for (const j of split) {
+      const cloudflareTakesPart = cloudflarePair({ from: kinds.get(j.sourceAccountId), to: kinds.get(j.destAccountId) });
+      out.set(j.id, {
+        cloudflareTakesPart,
+        routes: routeCards({
+          jobState: j.state,
+          cloudflareTakesPart,
+          counts: counts.filter((c) => c.jobId === j.id).map((c) => ({ ...c, route: c.route ?? '' })),
+          live: ctx.engine.liveByRoute(j.id),
+          limitUntil: limits.get(j.destAccountId) ?? null,
+        }),
+      });
+    }
+    return out;
+  }
 
   /**
    * Destination accounts at their daily upload limit (the app's count, or Google refusing
@@ -168,8 +204,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       if (!job) return reply.status(404).send(notFound);
       await ctx.engine[action](id);
       if (action === 'resume' || action === 'retry') {
-        ctx.wake.nudge(job.server as TransferServer);
-        if (job.server === 'cloudflare') ctx.cloudflareRunner?.now();
+        wakeFor(job.server);
       }
       return { ok: true };
     });
@@ -191,8 +226,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
       if (!file[0]) return reply.status(404).send(notFound);
       await ctx.engine[method as (typeof fileActions)[keyof typeof fileActions]](fileId);
       if (action === 'resume') {
-        ctx.wake.nudge(job!.server as TransferServer);
-        if (job!.server === 'cloudflare') ctx.cloudflareRunner?.now();
+        wakeFor(job!.server);
       }
       return { ok: true };
     });

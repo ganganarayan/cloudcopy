@@ -12,6 +12,7 @@ import {
   type ConflictAction,
   type Job,
   type JobFile,
+  type RouteCard,
 } from './api.js';
 
 const ACTIVE = new Set(['queued', 'preparing', 'scanning', 'planning', 'running', 'retrying', 'paused']);
@@ -207,6 +208,9 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
           <h3 className="font-medium truncate">{j.name}</h3>
           <p className="text-sm text-slate-400 break-words">{route(shared.accounts, j)}</p>
           <p className="text-sm text-slate-400">Runs on {SERVER_NAMES[j.server] ?? j.server}</p>
+          {j.server === 'auto' && j.cloudflareTakesPart === false && (
+            <p className="text-xs text-slate-400">Cloudflare carries only MEGA to Google Drive, so Google and Oracle share this one by size.</p>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <span className={`text-xs px-2 py-0.5 rounded ${color}`}>{text}</span>
@@ -236,6 +240,7 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
           </div>
         ))}
       </dl>
+      {j.routes && j.routes.length > 0 && <RouteCards routes={j.routes} />}
       {j.limitUntil && j.activeFiles === 0 && (
         <p className="mt-3 rounded border border-amber-700 bg-amber-950/30 px-3 py-2 text-sm">
           This Google Drive account has reached Google's daily upload limit (750 GB in any 24 hours). This transfer
@@ -260,6 +265,44 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
       </button>
       {open && <FileList job={j} live {...shared} />}
     </section>
+  );
+}
+
+const ROUTE_COLOR: Record<RouteCard['state'], string> = {
+  Running: 'bg-sky-900 text-sky-200',
+  'Daily limit': 'bg-amber-900 text-amber-200',
+  Paused: 'bg-amber-900 text-amber-200',
+  Waiting: 'bg-slate-700 text-slate-200',
+  Done: 'bg-emerald-900 text-emerald-200',
+  'Listing files': 'bg-slate-700 text-slate-200',
+};
+
+/** A transfer split by size: one card per route, each with its own speed, files and bytes. */
+function RouteCards({ routes }: { routes: RouteCard[] }) {
+  return (
+    <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 mt-3" aria-label="Routes carrying this transfer">
+      {routes.map((r) => (
+        <li key={r.route} className="border border-slate-700 rounded-lg p-3 bg-slate-950/40 text-sm">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium">{r.label}</span>
+            <span className={`text-xs px-2 py-0.5 rounded ${ROUTE_COLOR[r.state]}`}>{r.state}</span>
+          </div>
+          <dl className="grid grid-cols-2 gap-x-3 gap-y-1 mt-2 tabular-nums">
+            <dt className="text-slate-400">Speed</dt>
+            <dd>{r.speedBps > 0 ? formatSpeed(r.speedBps)[0] : '-'}</dd>
+            <dt className="text-slate-400">On their way</dt>
+            <dd>{r.activeFiles}</dd>
+            <dt className="text-slate-400">Files copied</dt>
+            <dd>
+              {r.completedFiles}
+              {r.failedFiles > 0 && <span className="text-red-400">, {r.failedFiles} failed</span>}
+            </dd>
+            <dt className="text-slate-400">Transferred</dt>
+            <dd title={allUnits(r.transferredBytes)}>{formatBytes(r.transferredBytes)}</dd>
+          </dl>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -339,7 +382,15 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
                           <span className="block text-slate-400 break-words">{route(shared.accounts, j)}</span>
                           {j.error && <span className="block text-red-400 break-words">{j.error}</span>}
                         </td>
-                        <td className="px-3 py-2">{SERVER_NAMES[j.server] ?? j.server}</td>
+                        <td className="px-3 py-2">
+                          {SERVER_NAMES[j.server] ?? j.server}
+                          {j.routes?.map((r) => (
+                            <span key={r.route} className="block text-xs text-slate-400">
+                              {r.label}: {r.completedFiles} files, {formatBytes(r.transferredBytes)}
+                              {r.failedFiles > 0 && <span className="text-red-400">, {r.failedFiles} failed</span>}
+                            </span>
+                          ))}
+                        </td>
                         <td className="px-3 py-2">
                           {j.completedFiles} of {j.totalFiles}
                           {j.failedFiles > 0 && <span className="block text-red-400">{j.failedFiles} failed</span>}

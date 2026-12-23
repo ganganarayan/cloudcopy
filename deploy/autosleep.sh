@@ -35,7 +35,7 @@ for env in /etc/cloudcopy/*.env; do
   n="$(psql "$url" -tAX -c "
     select count(*) from jobs j
     left join provider_accounts pa on pa.id = j.dest_account_id
-    where j.server = '$server' and (
+    where (j.server = '$server' or j.server = 'auto') and (
       (j.state not in ('completed', 'failed', 'cancelled', 'paused')
         and not (j.state = 'running'
           and coalesce(pa.uploaded_24h, 0) >= coalesce((select (value->>'dailyCapGb')::numeric from settings where key = 'engine.limits'), 730) * 1e9

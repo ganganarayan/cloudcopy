@@ -4,7 +4,7 @@ import type { AppContext } from '../api/server.js';
 import { jobFiles } from '../db/schema.js';
 import { CONFLICT_POLICIES, type TransferOptions } from '../engine/options.js';
 import type { DuplicateReport } from '../services/files.service.js';
-import { TRANSFER_SERVERS } from '../services/transfer-servers.service.js';
+import { RUN_CHOICES } from '../services/transfer-servers.service.js';
 import { formatBytes, formatIST } from './format.js';
 
 /** Calls the app's own API as the user, so every check there holds here too. Throws its message. */
@@ -61,6 +61,8 @@ interface ApiJob {
   error: string | null;
   speedBps?: number;
   conflicts?: number;
+  /** Split by size: what each route carries. */
+  routes?: { label: string; state: string; completedFiles: number; failedFiles: number; transferredBytes: number; speedBps: number }[];
 }
 
 const account = z.uuid().describe('Account id from list_accounts');
@@ -96,6 +98,14 @@ const summary = (j: ApiJob) => ({
   },
   copied: `${formatBytes(j.transferredBytes)} of ${formatBytes(j.totalBytes)}`,
   speed: j.speedBps ? `${formatBytes(j.speedBps)} per second` : null,
+  by_route: j.routes?.map((r) => ({
+    route: r.label,
+    state: r.state,
+    files_copied: r.completedFiles,
+    files_failed: r.failedFiles,
+    copied: formatBytes(r.transferredBytes),
+    speed: r.speedBps ? `${formatBytes(r.speedBps)} per second` : null,
+  })),
   created: formatIST(j.createdAt),
   finished: formatIST(j.finishedAt),
   error: j.error,
@@ -256,7 +266,13 @@ export const tools: Tool[] = [
             'overwrite: always replace, the old one goes to the trash. rename: keep both. ask: wait for a choice per file (resolve_conflicts). ' +
             "Left out: the user's own default from Settings.",
         ),
-      run_on: z.enum(TRANSFER_SERVERS).optional().describe('Server that carries the transfer. Left out: the one chosen in the app.'),
+      run_on: z
+        .enum(RUN_CHOICES)
+        .optional()
+        .describe(
+          'Route that carries the transfer: google, oracle, cloudflare (MEGA to Google Drive only), or auto: all three at once, small files on Cloudflare, ' +
+            'medium on Oracle, big on Google (limits in Settings; for pairs other than MEGA to Google Drive, Google and Oracle split them). Left out: the one chosen in the app.',
+        ),
     }),
     kind: 'careful',
     run: async (a, call, ctx) => {

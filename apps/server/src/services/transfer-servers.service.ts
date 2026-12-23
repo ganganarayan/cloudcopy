@@ -14,6 +14,13 @@ export type TransferServer = (typeof TRANSFER_SERVERS)[number];
 export const SERVER_LABELS: Record<TransferServer, string> = { google: 'Google Cloud', oracle: 'Oracle Cloud', cloudflare: 'Cloudflare' };
 /** The machines that run this program as a transfer server (TRANSFER_SERVER). */
 export const MACHINES = ['google', 'oracle'] as const;
+/** What "Run transfers on" can be set to: one route, or all three at once, by file size. */
+export const RUN_CHOICES = [...TRANSFER_SERVERS, 'auto'] as const;
+export type RunChoice = (typeof RUN_CHOICES)[number];
+export const CHOICE_LABELS: Record<RunChoice, string> = { ...SERVER_LABELS, auto: 'All three, by file size' };
+
+/** Cloudflare carries only MEGA to Google Drive. Provider ids of the two accounts. */
+export const cloudflarePair = (pair: { from?: string; to?: string }) => pair.from === 'mega' && pair.to === 'gdrive';
 
 /** A server reports every few seconds. Silent for this long, it counts as not connected. */
 const SILENT_SEC = 30;
@@ -59,18 +66,44 @@ export class TransferServers {
     });
   }
 
-  /** The server this user's transfers run on, until they choose another. */
-  async selected(userId: string): Promise<TransferServer> {
+  /** Where this user's transfers run, until they choose another. */
+  async selected(userId: string): Promise<RunChoice> {
     const [row] = await this.db.select({ value: settings.value }).from(settings).where(eq(settings.key, choiceKey(userId)));
-    return TRANSFER_SERVERS.find((s) => s === row?.value) ?? 'google';
+    return RUN_CHOICES.find((s) => s === row?.value) ?? 'google';
   }
 
-  async select(userId: string, kind: TransferServer): Promise<void> {
+  async select(userId: string, kind: RunChoice): Promise<void> {
     const changed = { value: kind, updatedAt: new Date(), updatedBy: userId };
     await this.db
       .insert(settings)
       .values({ key: choiceKey(userId), ...changed })
       .onConflictDoUpdate({ target: settings.key, set: changed });
+  }
+
+  /**
+   * Where a new transfer goes, or why it cannot start now. A transfer split by size gets a
+   * machine that lists its files and looks after it: a connected one, Google first, else
+   * one that wakes up for it.
+   */
+  async place(
+    choice: RunChoice,
+    pair: { from?: string; to?: string },
+  ): Promise<{ server: RunChoice; planner?: (typeof MACHINES)[number] } | { refused: string }> {
+    if (choice === 'cloudflare' && !cloudflarePair(pair)) {
+      return { refused: 'Cloudflare carries only MEGA to Google Drive. Choose Google Cloud or Oracle Cloud under "Run transfers on" for this one.' };
+    }
+    const list = await this.list();
+    if (choice === 'auto') {
+      const machines = list.filter((s) => (MACHINES as readonly string[]).includes(s.kind));
+      const pick = machines.find((s) => s.online) ?? machines.find((s) => s.wakes);
+      if (!pick) return { refused: 'Neither Google Cloud nor Oracle Cloud is connected right now. Try again in a minute.' };
+      return { server: 'auto', planner: pick.kind as (typeof MACHINES)[number] };
+    }
+    // A sleeping server is turned on: the transfer waits in line until it is up.
+    if (!list.some((s) => s.kind === choice && (s.online || s.wakes))) {
+      return { refused: `${SERVER_LABELS[choice]} is not connected right now. Choose another under "Run transfers on", or try again in a minute.` };
+    }
+    return { server: choice };
   }
 
   /** Called by the transfer server itself. The database's clock is used, so the machines need not agree on the time. */

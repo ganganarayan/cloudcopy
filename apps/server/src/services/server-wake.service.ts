@@ -149,7 +149,8 @@ export class ServerWake {
    * minutes and turns it on whenever it has work and is silent. Watching for a while, and not
    * only once, also covers a server that was just turning itself off when the work came.
    */
-  nudge(kind: TransferServer): void {
+  nudge(kind: TransferServer | 'auto'): void {
+    if (kind === 'auto') kind = 'google'; // split by size: Google carries the big files
     if (this.local || !WAKEABLE.includes(kind)) return;
     const until = Date.now() + WATCH_MS;
     const running = this.watching.has(kind);
@@ -176,7 +177,7 @@ export class ServerWake {
     const res = await this.db.execute(sql`
       SELECT count(*)::int AS n FROM jobs j
       LEFT JOIN provider_accounts pa ON pa.id = j.dest_account_id
-      WHERE j.server = ${kind} AND j.state IN ${sql.raw(`(${ACTIVE_JOB_STATES.map((x) => `'${x}'`).join(', ')})`)}
+      WHERE (j.server = ${kind} OR j.server = 'auto') AND j.state IN ${sql.raw(`(${ACTIVE_JOB_STATES.map((x) => `'${x}'`).join(', ')})`)}
         AND NOT (j.state = 'running' AND COALESCE(pa.uploaded_24h, 0) >= ${this.capBytes()}
                  AND pa.uploaded_24h_reset_at > now())
     `);

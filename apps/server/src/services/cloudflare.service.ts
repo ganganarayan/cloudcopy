@@ -15,11 +15,26 @@ const CHUNK_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * free: Cloudflare's free plan allows 10 ms of processor time per request, so pieces are
- * small and the Worker computes no checksum (Drive checks the size; a move keeps the original).
+ * small and the Worker checks only small files by MD5 (the others by size; a move keeps their original).
  * paid: Workers Paid, large pieces with the MD5 checked end to end.
  */
 export type CloudflarePlan = 'free' | 'paid';
 export const CF_PIECE_FOR: Record<CloudflarePlan, number> = { free: 4 * 1024 * 1024, paid: 64 * 1024 * 1024 };
+/**
+ * On the free plan files up to this size are still checked by MD5: the Worker's JavaScript
+ * MD5 of 1 MiB takes a few milliseconds, within the 10 ms the plan allows a request.
+ */
+export const CF_FREE_MD5_MAX = 1024 * 1024;
+
+/**
+ * Whether the Worker checks a file by MD5: always on Workers Paid, on the free plan only a
+ * small file. Never when resumed: the state of the bytes sent before is not kept. Without
+ * it a file is checked by size only, and a move keeps its original.
+ */
+export function cfChecksum(plan: CloudflarePlan, size: number, committedOffset: number): boolean {
+  if (committedOffset !== 0) return false;
+  return plan === 'paid' || size <= CF_FREE_MD5_MAX;
+}
 
 export interface CloudflareConfig {
   url: string;

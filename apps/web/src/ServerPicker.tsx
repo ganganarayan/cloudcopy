@@ -22,6 +22,8 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
 
   if (!list) return null;
   const selected = list.servers.find((s) => s.kind === list.selected);
+  const auto = list.selected === 'auto';
+  const up = (s: ServerList['servers'][number]) => s.online || s.wakes;
 
   const choose = async (kind: string) => {
     const before = list;
@@ -56,7 +58,18 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
               {s.online ? '' : s.wakes ? ' (asleep)' : ' (not connected)'}
             </option>
           ))}
+          <option value="auto">All three, by file size</option>
         </select>
+        {auto && (
+          <span role="status" className="text-sm flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300">
+            {list.servers.map((s) => (
+              <span key={s.kind} className="flex items-center gap-1.5">
+                <span aria-hidden="true">{up(s) ? '🟢' : '🟡'}</span>
+                {s.label}: {s.online ? 'connected' : s.wakes ? 'asleep, wakes up' : 'not connected'}
+              </span>
+            ))}
+          </span>
+        )}
         {selected && (
           <span role="status" className="text-sm flex items-center gap-1.5 text-slate-300">
             <span aria-hidden="true">{selected.online || selected.wakes ? '🟢' : '🟡'}</span>
@@ -65,7 +78,9 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
         )}
       </div>
       <p className="text-xs text-slate-400">
-        {list.selected === 'cloudflare'
+        {auto
+          ? `For new transfers: every route at once. Files up to ${list.bands.smallMb} MB go through Cloudflare, up to ${list.bands.bigMb} MB on Oracle Cloud, bigger ones on Google Cloud; a route with nothing left in its sizes takes the nearest ones. Cloudflare only carries MEGA to Google Drive: for other pairs Google and Oracle split the files at ${list.bands.bigMb} MB.`
+          : list.selected === 'cloudflare'
           ? 'For new transfers from MEGA to Google Drive. The files go through a Cloudflare Worker, straight from cloud to cloud.'
           : 'For new transfers. Files go straight from cloud to cloud through this server.'}
       </p>

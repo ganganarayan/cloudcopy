@@ -1,14 +1,19 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { TRANSFER_SERVERS, TransferServers } from '../../services/transfer-servers.service.js';
+import { RUN_CHOICES, TransferServers } from '../../services/transfer-servers.service.js';
 import type { AppContext } from '../server.js';
 
-const choice = z.object({ kind: z.enum(TRANSFER_SERVERS) });
+const choice = z.object({ kind: z.enum(RUN_CHOICES) });
 
 /** Which machine carries the transfers. The app and its address stay the same. */
 export function registerServerRoutes(app: FastifyInstance, ctx: AppContext): void {
   const servers = new TransferServers(ctx.db, ctx.engine.carriesTransfers, ctx.wake, ctx.cloudflare);
-  const list = async (userId: string) => ({ selected: await servers.selected(userId), servers: await servers.list() });
+  const list = async (userId: string) => ({
+    selected: await servers.selected(userId),
+    servers: await servers.list(),
+    /** Where "All three, by file size" divides a transfer. */
+    bands: ctx.settings.bands(),
+  });
 
   app.get('/servers', (req) => list(req.user.id));
 

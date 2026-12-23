@@ -4,9 +4,11 @@ import type { Db } from '../db/client.js';
 import { settings } from '../db/schema.js';
 import { openSecret, sealSecret } from '../security/crypto.js';
 import { parseTransferOptions, type TransferOptions } from '../engine/options.js';
+import { bandsFromMb, bandsToMb, DEFAULT_BANDS } from '../engine/route-bands.js';
 
 const GOOGLE = 'google.oauth';
 const LIMITS = 'engine.limits';
+const BANDS = 'engine.bands';
 const defaultsKey = (userId: string) => `transfer.defaults:${userId}`;
 
 /** Files at once. The memory budget can lower it. */
@@ -20,6 +22,11 @@ interface SavedGoogle {
 export interface EngineLimits {
   maxFiles: number;
   dailyCapGb: number;
+}
+/** Where "All three, by file size" divides a transfer: up to smallMb Cloudflare, over bigMb Google, Oracle between. */
+export interface SplitBands {
+  smallMb: number;
+  bigMb: number;
 }
 
 /** First and last 4 characters, so the owner can tell which secret is saved. Short ones show nothing. */
@@ -46,10 +53,12 @@ export class SettingsService {
 
   /** Returns a warning when the saved Google secret cannot be read (the encryption key was changed). */
   async load(): Promise<string | null> {
-    const rows = await this.db.select().from(settings).where(inArray(settings.key, [GOOGLE, LIMITS]));
+    const rows = await this.db.select().from(settings).where(inArray(settings.key, [GOOGLE, LIMITS, BANDS]));
     const saved = new Map(rows.map((r) => [r.key, r.value]));
     const limits = saved.get(LIMITS) as EngineLimits | undefined;
     if (limits) this.applyLimits(limits);
+    const bands = saved.get(BANDS) as SplitBands | undefined;
+    this.config.engine.bands = bands ? bandsFromMb(bands.smallMb, bands.bigMb) : { ...DEFAULT_BANDS };
     const google = saved.get(GOOGLE) as SavedGoogle | undefined;
     if (!google) return null;
     try {
@@ -118,6 +127,16 @@ export class SettingsService {
     // Per file: one chunk being sent, one waiting, one being put together, and the download's own buffers.
     const fits = Math.floor((memoryBudgetMb * 1024 * 1024) / (4 * chunkSize));
     return Math.max(1, Math.min(MAX_FILES, fits));
+  }
+
+  bands(): SplitBands {
+    return bandsToMb(this.config.engine.bands);
+  }
+
+  async saveBands(value: SplitBands, by: string): Promise<void> {
+    if (!(value.smallMb > 0 && value.bigMb > value.smallMb)) throw new Error('The big-file limit must be above the small-file limit');
+    await this.put(BANDS, value, by);
+    this.config.engine.bands = bandsFromMb(value.smallMb, value.bigMb);
   }
 
   async saveLimits(value: EngineLimits, by: string): Promise<void> {

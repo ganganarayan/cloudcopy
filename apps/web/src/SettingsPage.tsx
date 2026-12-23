@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings } from './api.js';
+import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -35,6 +35,7 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       <PasswordSection email={email} onToast={onToast} />
       {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
       {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
+      {settings.wake && <BandsSection saved={settings.bands} onToast={onToast} />}
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
     </div>
   );
@@ -302,8 +303,8 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
           <label className="flex items-start gap-2 text-sm text-slate-300">
             <input type="radio" name="cloudflare-plan" className="mt-1" checked={plan === 'free'} onChange={() => setPlan('free')} />
             <span>
-              Free: pieces of 4 MB and no checksum, because the free plan gives the Worker very little processor time. Drive
-              still checks each file's size. A move keeps the original, since the copy cannot be confirmed by checksum.
+              Free: pieces of 4 MB, because the free plan gives the Worker very little processor time. Files up to 1 MB are
+              confirmed by checksum; larger ones by their size only, and a move keeps their original.
             </span>
           </label>
           <label className="flex items-start gap-2 text-sm text-slate-300">
@@ -319,6 +320,47 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
             Saved. {status}.
           </p>
         )}
+      </form>
+    </Section>
+  );
+}
+
+/** Where "All three, by file size" divides a transfer between the three routes. */
+function BandsSection({ saved, onToast }: SectionProps & { saved: SplitBands }) {
+  const [small, setSmall] = useState(String(saved.smallMb));
+  const [big, setBig] = useState(String(saved.bigMb));
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const { bands } = await api.saveBands({ smallMb: Number(small), bigMb: Number(big) });
+      setSmall(String(bands.smallMb));
+      setBig(String(bands.bigMb));
+      onToast('Size limits saved. Transfers use them at once.');
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Section
+      title="All three, by file size"
+      text="With All three under Run transfers on, one transfer is carried by every route at once: small files through Cloudflare, medium ones on Oracle Cloud, big ones on Google Cloud. A route with nothing left in its own sizes takes the nearest sizes still waiting. Cloudflare only carries MEGA to Google Drive; for other pairs Google and Oracle share the files, split at the big-file limit."
+    >
+      <form onSubmit={submit} className="space-y-4">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Labelled label="Small files: up to (MB)" hint="These go through Cloudflare.">
+            <input className={input} type="number" required min={1} step="any" value={small} onChange={(e) => setSmall(e.target.value)} />
+          </Labelled>
+          <Labelled label="Big files: over (MB)" hint="These go on Google Cloud. Sizes in between go on Oracle Cloud.">
+            <input className={input} type="number" required min={1} step="any" value={big} onChange={(e) => setBig(e.target.value)} />
+          </Labelled>
+        </div>
+        <button className={save} disabled={busy}>
+          {busy ? 'Saving…' : 'Save size limits'}
+        </button>
       </form>
     </Section>
   );

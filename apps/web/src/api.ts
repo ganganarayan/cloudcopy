@@ -53,6 +53,21 @@ export interface Job {
   startedAt: string | null;
   finishedAt: string | null;
   error: string | null;
+  /** Split by size ("auto"): what each route carries of it. */
+  routes?: RouteCard[];
+  /** Split by size: false when the pair is not MEGA to Google Drive, so Google and Oracle share it. */
+  cloudflareTakesPart?: boolean;
+}
+
+export interface RouteCard {
+  route: 'google' | 'oracle' | 'cloudflare';
+  label: string;
+  state: 'Running' | 'Daily limit' | 'Paused' | 'Waiting' | 'Done' | 'Listing files';
+  speedBps: number;
+  activeFiles: number;
+  completedFiles: number;
+  failedFiles: number;
+  transferredBytes: number;
 }
 
 export type ConflictPolicy = 'skip' | 'skip_if_same_size' | 'replace_older' | 'overwrite' | 'rename' | 'ask';
@@ -120,6 +135,13 @@ export interface Settings {
   wake: { google: WakeSettings | null } | null;
   /** Only for the super admin. The secret itself never leaves the server. */
   cloudflare: CloudflareSettings | null;
+  /** Where "All three, by file size" divides a transfer. */
+  bands: SplitBands;
+}
+/** Up to smallMb: Cloudflare. Over bigMb: Google. Oracle in between. */
+export interface SplitBands {
+  smallMb: number;
+  bigMb: number;
 }
 export interface CloudflareSettings {
   url: string;
@@ -194,12 +216,18 @@ export class ApiError extends Error {
   }
 }
 
-export const SERVER_NAMES: Record<string, string> = { google: 'Google Cloud', oracle: 'Oracle Cloud' };
+export const SERVER_NAMES: Record<string, string> = {
+  google: 'Google Cloud',
+  oracle: 'Oracle Cloud',
+  cloudflare: 'Cloudflare',
+  auto: 'All three, by file size',
+};
 
 export interface ServerList {
   /** Where this user's new transfers run. */
   selected: string;
   servers: { kind: string; label: string; online: boolean; wakes: boolean; lastSeenAt: string | null; commit: string | null }[];
+  bands: SplitBands;
 }
 
 /** Fired when the server no longer recognises this browser's session. */
@@ -240,6 +268,7 @@ export const api = {
     putJson('/settings/cloudflare', input).then((r) => json<{ cloudflare: CloudflareSettings; status: string }>(r)),
   saveWake: (input: { project: string; zone: string; instance: string; key?: string }) =>
     putJson('/settings/wake/google', input).then((r) => json<{ wake: WakeSettings; status: string }>(r)),
+  saveBands: (bands: SplitBands) => putJson('/settings/bands', bands).then((r) => json<{ bands: SplitBands }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>
     putJson('/settings/limits', { maxFiles, dailyCapGb })
       .then((r) => json<{ limits: NonNullable<Settings['limits']> }>(r))

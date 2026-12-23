@@ -353,8 +353,10 @@ export const jobs = pgTable(
       .notNull()
       .references(() => providerAccounts.id),
     name: text('name').notNull(),
-    /** The transfer server that carries it: 'google' or 'oracle'. */
+    /** The route that carries it: 'google', 'oracle', 'cloudflare', or 'auto' (all three, by file size). */
     server: text('server').notNull().default('google'),
+    /** On an 'auto' transfer: the machine that lists its files and looks after it. NULL otherwise. */
+    planner: text('planner'),
     state: jobStateEnum('state').notNull().default('queued'),
     mode: jobModeEnum('mode').notNull().default('copy'),
     /** [{nodeId, path, isFolder}] chosen in the dual-pane UI. */
@@ -467,6 +469,8 @@ export const jobFiles = pgTable(
     attempt: integer('attempt').notNull().default(0),
     error: text('error'),
     claimedBy: text('claimed_by'),
+    /** The route that took the file last: 'google', 'oracle' or 'cloudflare'. Set when it is claimed. */
+    carriedBy: text('carried_by'),
     claimHeartbeatAt: timestamp('claim_heartbeat_at', { withTimezone: true }),
     startedAt: timestamp('started_at', { withTimezone: true }),
     finishedAt: timestamp('finished_at', { withTimezone: true }),
@@ -481,6 +485,10 @@ export const jobFiles = pgTable(
     // The next files to claim, in order, without sorting every waiting file each time.
     index('idx_jf_claim')
       .on(t.jobId, t.sourcePath)
+      .where(sql`${t.state} = 'pending' AND ${t.paused} = false`),
+    // The same by size, for the size bands of a transfer split between the routes.
+    index('idx_jf_claim_size')
+      .on(t.jobId, t.sizeBytes)
       .where(sql`${t.state} = 'pending' AND ${t.paused} = false`),
   ],
 );

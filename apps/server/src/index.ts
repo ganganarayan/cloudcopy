@@ -20,7 +20,7 @@ import { listenSignals, sendSignals, type NewsSignal, type WorkSignal } from './
 import { startWorker } from './worker.js';
 import { ServerWake } from './services/server-wake.service.js';
 import { CloudflareRoute } from './services/cloudflare.service.js';
-import { CloudflareRunner } from './cloudflare-runner.js';
+import { CLOUDFLARE_FILES_AT_ONCE, CloudflareRunner } from './cloudflare-runner.js';
 
 // The same program in two roles. With TRANSFER_SERVER set it carries transfers and nothing else.
 // Without it, it is the app: pages, sign-in, lists and the database, and no file data.
@@ -107,6 +107,7 @@ async function runApp(): Promise<void> {
         const cfBus = new ProgressBus();
         const cfEngine = new TransferEngine(config, db, log, cfEvents, cfBus, metrics, new ProviderRegistry(config), { kind: 'server', name: 'cloudflare' });
         cfEngine.cloudflare = cloudflare;
+        cfEngine.filesAtOnce = CLOUDFLARE_FILES_AT_ONCE;
         return startWorker('cloudflare', { config, db, log, events: cfEvents, bus: cfBus, engine: cfEngine, settings });
       })
     : undefined;

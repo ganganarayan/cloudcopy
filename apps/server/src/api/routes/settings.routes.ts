@@ -30,6 +30,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       limits: admin ? settings.limits() : null,
       wake: admin ? { google: await ctx.wake.view('google') } : null,
       cloudflare: admin ? await ctx.cloudflare.view() : null,
+      bands: settings.bands(),
     };
   });
 
@@ -100,6 +101,18 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     } catch (err) {
       return bad(reply, (err as Error).message);
     }
+  });
+
+  // Where "All three, by file size" divides a transfer between Cloudflare, Oracle and Google.
+  app.put('/settings/bands', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({ smallMb: z.number().min(1).max(100_000), bigMb: z.number().min(1).max(1_000_000) })
+      .refine((v) => v.bigMb > v.smallMb)
+      .safeParse(req.body);
+    if (!b.success) return bad(reply, 'Enter the sizes in MB, with the big-file limit above the small-file limit');
+    await settings.saveBands(b.data, req.user.id);
+    ctx.engine.settingsChanged(); // the transfer servers read them again at once
+    return { bands: settings.bands() };
   });
 
   app.put('/settings/limits', superAdminOnly, async (req, reply) => {
