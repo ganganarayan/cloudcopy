@@ -13,6 +13,7 @@ import {
   type Job,
   type JobFile,
   type RouteCard,
+  type RouteRuns,
 } from './api.js';
 
 const ACTIVE = new Set(['queued', 'preparing', 'scanning', 'planning', 'running', 'retrying', 'paused']);
@@ -419,6 +420,7 @@ export function TransferLog({ jobs, ...shared }: Shared & { jobs: Job[] }) {
                       {open === j.id && (
                         <tr>
                           <td colSpan={9} className="px-3 pb-3 whitespace-normal">
+                            <RunList job={j} live={isActive(j)} />
                             <FileList job={j} live={isActive(j)} {...shared} />
                           </td>
                         </tr>
@@ -444,6 +446,95 @@ function Speed({ bps }: { bps: number | null }) {
       {main}
       <span className="block text-xs text-slate-400">{other}</span>
     </td>
+  );
+}
+
+// ── runs of one transfer ────────────────────────────────────────────────────────
+
+const END_COLOR: Record<string, string> = {
+  Running: 'text-sky-400',
+  Paused: 'text-amber-400',
+  'Daily limit': 'text-amber-400',
+  Cancelled: 'text-red-400',
+  Finished: 'text-emerald-400',
+  Stopped: 'text-slate-400',
+};
+
+/** One entry per route, each opening to its runs: when, how long, how much and how fast. */
+function RunList({ job, live }: { job: Job; live: boolean }) {
+  const [routes, setRoutes] = useState<RouteRuns[] | null>(null);
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const load = useCallback(() => api.jobRuns(job.id).then(setRoutes).catch(() => {}), [job.id]);
+  useEffect(() => void load(), [load, job.state]);
+  useEffect(() => {
+    if (!live) return;
+    const t = setInterval(load, 30_000);
+    return () => clearInterval(t);
+  }, [live, load]);
+  if (!routes) return <p className="text-slate-400 py-2">Loading runs...</p>;
+  if (routes.length === 0) return <p className="text-slate-400 py-2">No file has finished yet, so there are no runs to show.</p>;
+  const toggle = (r: string) =>
+    setOpen((o) => {
+      const n = new Set(o);
+      if (n.has(r)) n.delete(r);
+      else n.add(r);
+      return n;
+    });
+  return (
+    <div className="my-3 space-y-2">
+      <h3 className="font-medium">Runs</h3>
+      {routes.map((r) => (
+        <div key={r.route} className="border border-slate-700 rounded-lg">
+          <button
+            type="button"
+            className="w-full text-left px-3 py-2 hover:bg-slate-800/50"
+            aria-expanded={open.has(r.route)}
+            onClick={() => toggle(r.route)}
+          >
+            <span className="text-slate-400">{open.has(r.route) ? '-' : '+'}</span> <span className="font-medium">{r.label}</span>
+            <span className="text-slate-400">
+              {' '}
+              {r.runs.length} {r.runs.length === 1 ? 'run' : 'runs'}, {r.files} files, {formatBytes(r.bytes)} in {formatDuration(r.seconds)}
+              {r.bps > 0 && `, ${formatSpeed(r.bps)[0]} on average`}
+            </span>
+          </button>
+          {open.has(r.route) && (
+            <div className="overflow-x-auto border-t border-slate-800">
+              <table className="w-full text-sm whitespace-nowrap tabular-nums">
+                <thead className="text-left text-slate-400">
+                  <tr>
+                    {['From', 'To', 'How long', 'Files', 'Data', 'Rate', 'Began', 'Ended'].map((h) => (
+                      <th key={h} className="px-3 py-1.5 font-medium">
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {r.runs.map((s) => (
+                    <tr key={s.startedAt} className="border-t border-slate-800">
+                      <td className="px-3 py-1.5">{formatIST(s.startedAt)}</td>
+                      <td className="px-3 py-1.5">{s.endReason === 'Running' ? 'now' : formatIST(s.endedAt)}</td>
+                      <td className="px-3 py-1.5">{formatDuration(s.seconds)}</td>
+                      <td className="px-3 py-1.5">{s.files}</td>
+                      <td className="px-3 py-1.5" title={allUnits(s.bytes)}>
+                        {formatBytes(s.bytes)}
+                      </td>
+                      <td className="px-3 py-1.5">{s.bps > 0 ? formatSpeed(s.bps)[0] : '-'}</td>
+                      <td className="px-3 py-1.5 text-slate-300">{s.startReason}</td>
+                      <td className={`px-3 py-1.5 ${END_COLOR[s.endReason] ?? ''}`}>{s.endReason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ))}
+      <p className="text-xs text-slate-400">
+        A run ends when the transfer is paused, cancelled or reaches the daily limit, or when no file finishes for 15 minutes.
+      </p>
+    </div>
   );
 }
 

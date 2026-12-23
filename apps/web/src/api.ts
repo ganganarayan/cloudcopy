@@ -70,6 +70,28 @@ export interface RouteCard {
   transferredBytes: number;
 }
 
+/** One stretch of a transfer on one route, from a start or resume to the next stop. */
+export interface RunSegment {
+  startedAt: string;
+  endedAt: string;
+  seconds: number;
+  files: number;
+  bytes: number;
+  bps: number;
+  startReason: 'Started' | 'Resumed' | 'After the daily limit' | 'Went on';
+  endReason: 'Running' | 'Paused' | 'Daily limit' | 'Cancelled' | 'Finished' | 'Stopped';
+}
+
+export interface RouteRuns {
+  route: string;
+  label: string;
+  files: number;
+  bytes: number;
+  seconds: number;
+  bps: number;
+  runs: RunSegment[];
+}
+
 export type ConflictPolicy = 'skip' | 'skip_if_same_size' | 'replace_older' | 'overwrite' | 'rename' | 'ask';
 export type ConflictAction = 'skip' | 'replace' | 'rename';
 export type Operation = 'copy' | 'move';
@@ -369,6 +391,8 @@ export const api = {
     fetch(`${base}/jobs/${id}/${action}`, { method: 'POST' }).then((r) => json(r)),
   jobFiles: (id: string) =>
     fetch(`${base}/jobs/${id}/files`).then((r) => json<{ files: JobFile[] }>(r)).then((d) => d.files),
+  jobRuns: (id: string) =>
+    fetch(`${base}/jobs/${id}/runs`).then((r) => json<{ routes: RouteRuns[] }>(r)).then((d) => d.routes),
   fileAction: (jobId: string, fileId: string, action: 'pause' | 'resume' | 'cancel') =>
     fetch(`${base}/jobs/${jobId}/files/${fileId}/${action}`, { method: 'POST' }).then((r) => json(r)),
 };

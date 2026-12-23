@@ -6,7 +6,10 @@ import { jobFiles, jobs, providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
 import { cloudflarePair, RUN_CHOICES, TransferServers } from '../../services/transfer-servers.service.js';
 import { routeCards, type RouteCard } from '../../services/route-view.js';
-import { SPLIT } from '../../engine/route-bands.js';
+import { SPLIT, SPLIT_ROUTES } from '../../engine/route-bands.js';
+import { runSegments, type JobMark, type MinuteBucket, type StopKind } from '../../services/run-segments.js';
+
+const SPLIT_ROUTE_NAMES: readonly string[] = SPLIT_ROUTES;
 
 const selectionEntry = z.object({
   nodeId: z.string(),
@@ -185,6 +188,54 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
         startedAt: f.startedAt,
         finishedAt: f.finishedAt,
       })),
+    };
+  });
+
+  // The runs of a transfer, per route: each stretch from a start or resume to the next stop.
+  app.get('/jobs/:id/runs', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const job = await ownJob(req.user.id, id);
+    if (!job) return reply.status(404).send(notFound);
+    const fallback = SPLIT_ROUTE_NAMES.includes(job.server) ? job.server : 'google';
+    const minutes = await ctx.db.execute(sql`
+      SELECT COALESCE(carried_by, ${fallback}) AS route, date_trunc('minute', finished_at) AS minute,
+             count(*)::int AS files, COALESCE(sum(size_bytes), 0)::bigint AS bytes,
+             min(started_at) AS first_start, min(finished_at) AS first_finish, max(finished_at) AS last_finish
+      FROM job_files
+      WHERE job_id = ${id} AND state = 'completed' AND finished_at IS NOT NULL
+      GROUP BY 1, 2 ORDER BY 1, 2
+    `);
+    const evs = await ctx.db.execute(sql`
+      SELECT type, created_at, payload->>'resumesAt' AS until FROM events
+      WHERE type IN ('JobPaused', 'JobResumed', 'JobCancelled', 'ProviderQuotaHit') AND payload->>'jobId' = ${id}
+    `);
+    const limits = await ctx.db.execute(sql`
+      SELECT ts, data->>'triesAgainAt' AS until FROM logs
+      WHERE job_id = ${id} AND message LIKE 'Google refuses uploads%'
+    `);
+    const kinds: Record<string, StopKind> = { JobPaused: 'paused', JobResumed: 'resumed', JobCancelled: 'cancelled', ProviderQuotaHit: 'limit' };
+    const at = (v: unknown) => new Date(v as string);
+    const marks: JobMark[] = [
+      ...evs.rows.map((r) => ({ kind: kinds[r.type as string]!, at: at(r.created_at), until: r.until ? at(r.until) : null })),
+      ...limits.rows.map((r) => ({ kind: 'limit' as const, at: at(r.ts), until: r.until ? at(r.until) : null })),
+    ];
+    const buckets: MinuteBucket[] = minutes.rows.map((r) => ({
+      route: r.route as string,
+      minute: at(r.minute),
+      files: Number(r.files),
+      bytes: Number(r.bytes),
+      firstStart: r.first_start ? at(r.first_start) : null,
+      firstFinish: at(r.first_finish),
+      lastFinish: at(r.last_finish),
+    }));
+    return {
+      routes: runSegments({
+        buckets,
+        marks,
+        jobStartedAt: job.startedAt,
+        jobActive: !['completed', 'failed', 'cancelled'].includes(job.state),
+        now: new Date(),
+      }),
     };
   });
 
