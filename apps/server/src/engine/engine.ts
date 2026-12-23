@@ -23,7 +23,7 @@ import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
 import { PipeClient, pipeAvailable } from './pipe.js';
 import { CloudflarePipe } from './cloudflare-pipe.js';
-import type { CloudflareRoute } from '../services/cloudflare.service.js';
+import { CF_PIECE_FOR, type CloudflareRoute } from '../services/cloudflare.service.js';
 import { QUICK, fetchWhole } from './quick.js';
 
 /** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
@@ -1006,10 +1006,12 @@ export class TransferEngine {
           throw new ProviderError('unknown', 'Cloudflare carries only MEGA to Google Drive. Run this transfer on Google Cloud or Oracle Cloud.');
         }
         const src = await source.rawDownload(file.sourceNodeId);
+        // On the free plan the Worker has too little processor time for a checksum.
+        const plan = (await route.config())?.plan ?? 'free';
         const p = (pipe = new CloudflarePipe(
           route,
           { ...src, size: file.sizeBytes },
-          { start: offset, uploadUrl: dest.rawUploadUrl(session), md5: committedOffset === 0 },
+          { start: offset, uploadUrl: dest.rawUploadUrl(session), md5: plan === 'paid' && committedOffset === 0, piece: CF_PIECE_FOR[plan] },
         ));
         pieces = mapIter(timed(p.chunks(), pace.down), (c) => ({
           offset: c.offset,

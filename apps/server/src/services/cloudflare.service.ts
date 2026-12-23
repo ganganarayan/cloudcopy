@@ -13,16 +13,33 @@ const HEALTH_TIMEOUT_MS = 10_000;
 /** One piece of at most 64 MiB: even slow, it is done well within this. */
 const CHUNK_TIMEOUT_MS = 10 * 60_000;
 
+/**
+ * free: Cloudflare's free plan allows 10 ms of processor time per request, so pieces are
+ * small and the Worker computes no checksum (Drive checks the size; a move keeps the original).
+ * paid: Workers Paid, large pieces with the MD5 checked end to end.
+ */
+export type CloudflarePlan = 'free' | 'paid';
+export const CF_PIECE_FOR: Record<CloudflarePlan, number> = { free: 4 * 1024 * 1024, paid: 64 * 1024 * 1024 };
+
+export interface CloudflareConfig {
+  url: string;
+  secret: string;
+  plan: CloudflarePlan;
+}
+
 interface Saved {
   url: string;
   /** AES-256-GCM sealed, base64. */
   sealed: string;
   mask: string;
+  /** Missing on routes saved before the choice existed: those were set up on the free plan. */
+  plan?: CloudflarePlan;
 }
 
 export interface CloudflareView {
   url: string;
   secretMask: string;
+  plan: CloudflarePlan;
 }
 
 /** The MD5 state that travels with each piece (see deploy/cloudflare/md5.mjs). */
@@ -57,7 +74,7 @@ const CODES: ProviderErrorCode[] = ['network', 'server', 'rate_limited', 'quota_
  */
 export class CloudflareRoute {
   private readonly secretKey: Buffer;
-  private cached: { at: number; value: { url: string; secret: string } | null } | null = null;
+  private cached: { at: number; value: CloudflareConfig | null } | null = null;
   private health: { at: number; ok: boolean; message: string; pending?: Promise<void> } = { at: 0, ok: false, message: '' };
 
   constructor(
@@ -74,28 +91,30 @@ export class CloudflareRoute {
   }
 
   /** Read from the database at most once a minute, so a change made by the app reaches every process. */
-  async config(): Promise<{ url: string; secret: string } | null> {
+  async config(): Promise<CloudflareConfig | null> {
     if (this.cached && Date.now() - this.cached.at < 60_000) return this.cached.value;
     const s = await this.saved();
-    const value = s ? { url: s.url, secret: openSecret(Buffer.from(s.sealed, 'base64'), this.secretKey).toString('utf8') } : null;
+    const value = s
+      ? { url: s.url, secret: openSecret(Buffer.from(s.sealed, 'base64'), this.secretKey).toString('utf8'), plan: s.plan ?? 'free' }
+      : null;
     this.cached = { at: Date.now(), value };
     return value;
   }
 
   async view(): Promise<CloudflareView | null> {
     const s = await this.saved();
-    return s ? { url: s.url, secretMask: s.mask } : null;
+    return s ? { url: s.url, secretMask: s.mask, plan: s.plan ?? 'free' } : null;
   }
 
   /** Checks the Worker with the new values first: nothing is saved when it refuses. */
-  async save(input: { url: string; secret?: string }, by: string): Promise<{ view: CloudflareView; message: string }> {
+  async save(input: { url: string; secret?: string; plan: CloudflarePlan }, by: string): Promise<{ view: CloudflareView; message: string }> {
     const url = input.url.trim().replace(/\/+$/, '');
     if (!/^https:\/\/[^\s/]+(\/[^\s]*)?$/.test(url)) throw new Error('Enter the Worker address, starting with https://');
     const secret = input.secret?.trim() || (await this.config())?.secret;
     if (!secret) throw new Error('Enter the secret');
     const check = await this.check({ url, secret });
     if (!check.ok) throw new Error(check.message);
-    const value: Saved = { url, sealed: sealSecret(secret, this.secretKey).toString('base64'), mask: maskSecret(secret) };
+    const value: Saved = { url, sealed: sealSecret(secret, this.secretKey).toString('base64'), mask: maskSecret(secret), plan: input.plan };
     const changed = { value, updatedAt: new Date(), updatedBy: by };
     await this.db.insert(settings).values({ key: KEY, ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
     this.cached = null;
@@ -149,7 +168,14 @@ export class CloudflareRoute {
       throw new ProviderError('network', `Cloudflare Worker not reached: ${(err as Error).message}`);
     }
     if (res.status === 401) throw new ProviderError('unknown', 'The Cloudflare Worker refused the secret. Check it in Settings.');
-    if (!res.ok) throw new ProviderError(res.status >= 500 ? 'server' : 'network', `The Cloudflare Worker answered ${res.status}`);
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      // Cloudflare's own page when the Worker ran out of processor time (error 1102).
+      if (/1102|exceeded (its )?(resource|cpu)/i.test(text)) {
+        throw new ProviderError('server', 'Cloudflare stopped the Worker: it used more processor time than the plan allows');
+      }
+      throw new ProviderError(res.status >= 500 ? 'server' : 'network', `The Cloudflare Worker answered ${res.status}`);
+    }
     const body = (await res.json().catch(() => null)) as
       | (ChunkReply & { ok: true })
       | { ok: false; code: string; message: string; retryAfterMs: number | null }

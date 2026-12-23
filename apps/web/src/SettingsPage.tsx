@@ -244,6 +244,7 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
   const [cf, setCf] = useState(saved);
   const [url, setUrl] = useState(saved?.url ?? '');
   const [secret, setSecret] = useState('');
+  const [plan, setPlan] = useState<'free' | 'paid'>(saved?.plan ?? 'free');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -252,9 +253,10 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
     setBusy(true);
     setStatus(null);
     try {
-      const r = await api.saveCloudflare({ url: url.trim(), secret: secret.trim() || undefined });
+      const r = await api.saveCloudflare({ url: url.trim(), secret: secret.trim() || undefined, plan });
       setCf(r.cloudflare);
       setUrl(r.cloudflare.url);
+      setPlan(r.cloudflare.plan);
       setSecret('');
       setStatus(r.status);
     } catch (err) {
@@ -295,6 +297,20 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
             onChange={(e) => setSecret(e.target.value)}
           />
         </Labelled>
+        <fieldset className="space-y-2">
+          <legend className="text-sm font-medium text-slate-200">Cloudflare plan</legend>
+          <label className="flex items-start gap-2 text-sm text-slate-300">
+            <input type="radio" name="cloudflare-plan" className="mt-1" checked={plan === 'free'} onChange={() => setPlan('free')} />
+            <span>
+              Free: pieces of 4 MB and no checksum, because the free plan gives the Worker very little processor time. Drive
+              still checks each file's size. A move keeps the original, since the copy cannot be confirmed by checksum.
+            </span>
+          </label>
+          <label className="flex items-start gap-2 text-sm text-slate-300">
+            <input type="radio" name="cloudflare-plan" className="mt-1" checked={plan === 'paid'} onChange={() => setPlan('paid')} />
+            <span>Workers Paid: pieces of 64 MB, faster, with every file's checksum confirmed.</span>
+          </label>
+        </fieldset>
         <button className={save} disabled={busy}>
           {busy ? 'Checking the Worker…' : 'Save and check'}
         </button>

@@ -89,11 +89,12 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
         url: z.string().trim().max(300),
         /** Left out to keep the saved one. */
         secret: z.string().trim().max(500).optional(),
+        plan: z.enum(['free', 'paid']).default('free'),
       })
       .safeParse(req.body);
     if (!b.success) return bad(reply, 'Enter the Worker address and its secret');
     try {
-      const { view, message } = await ctx.cloudflare.save({ url: b.data.url, secret: b.data.secret || undefined }, req.user.id);
+      const { view, message } = await ctx.cloudflare.save({ url: b.data.url, secret: b.data.secret || undefined, plan: b.data.plan }, req.user.id);
       ctx.log.info('system', 'Cloudflare route saved', { by: req.user.id });
       return { cloudflare: view, status: message };
     } catch (err) {

@@ -124,6 +124,7 @@ export interface Settings {
 export interface CloudflareSettings {
   url: string;
   secretMask: string;
+  plan: 'free' | 'paid';
 }
 export interface WakeSettings {
   project: string;
@@ -235,7 +236,7 @@ export const api = {
     putJson('/settings/google', { clientId, clientSecret }).then((r) =>
       json<{ google: NonNullable<Settings['google']>; check: GoogleCheck }>(r),
     ),
-  saveCloudflare: (input: { url: string; secret?: string }) =>
+  saveCloudflare: (input: { url: string; secret?: string; plan: 'free' | 'paid' }) =>
     putJson('/settings/cloudflare', input).then((r) => json<{ cloudflare: CloudflareSettings; status: string }>(r)),
   saveWake: (input: { project: string; zone: string; instance: string; key?: string }) =>
     putJson('/settings/wake/google', input).then((r) => json<{ wake: WakeSettings; status: string }>(r)),
