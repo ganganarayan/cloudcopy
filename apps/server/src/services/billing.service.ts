@@ -379,8 +379,10 @@ export class BillingService {
     if (status < 200 || status >= 300) throw new Error(j.message ?? `Oracle Cloud answered ${status}`);
     const items = j.items ?? [];
     const amount = items.reduce((sum, i) => sum + (i.computedAmount ?? 0), 0);
-    const currency = items.find((i) => i.currency)?.currency ?? null;
-    return { amount, currency, asOf: now.toISOString(), note: items.length === 0 ? 'Nothing billed this month' : null };
+    // Oracle leaves the currency blank on a tenancy that has only used Always Free.
+    const currency = items.map((i) => (i.currency ?? '').trim()).find(Boolean) ?? null;
+    const nothing = amount === 0 && !currency;
+    return { amount, currency, asOf: now.toISOString(), note: items.length === 0 || nothing ? 'Always Free: nothing billed' : null };
   }
 
   private async readCloudflare(c: SavedCloudflare, now: Date): Promise<Omit<RouteBill, 'periodStart'>> {
@@ -400,7 +402,8 @@ export class BillingService {
     const live = (subs.result ?? []).filter((s) => (s.state ?? '').toLowerCase() !== 'cancelled');
     const plan = live.reduce((sum, s) => sum + (s.price ?? 0) * (perMonth[(s.frequency ?? 'monthly').toLowerCase()] ?? 1), 0);
     const currency = live.find((s) => s.currency)?.currency ?? 'USD';
-    const paid = live.length > 0;
+    // The free plans are listed too, at a price of 0.
+    const paid = plan > 0;
 
     // Workers use this month, for what the plan does not include. Best effort: the plan alone stands without it.
     let overage = 0;

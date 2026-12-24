@@ -448,6 +448,7 @@ export function formatDay(day: string): string {
 
 /** An amount of money, always in Indian digit grouping, with the provider's currency. */
 export function formatMoney(amount: number, currency: string | null): string {
+  if (!currency) return inIndia(amount, 2);
   try {
     return new Intl.NumberFormat('en-IN', { style: 'currency', currency: currency ?? 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
   } catch {
