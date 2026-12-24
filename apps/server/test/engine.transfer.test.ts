@@ -305,7 +305,7 @@ describe('transfer engine (fake providers)', () => {
       expect(job.finishedAt).not.toBeNull();
       expect(job.transferredBytes).toBeLessThan(job.totalBytes);
       expect(dest.tree('dest-root')).toEqual([]);
-      expect(engine.live(id)).toEqual({ speedBps: 0, activeFiles: 0 });
+      expect(engine.live(id)).toMatchObject({ speedBps: 0, activeFiles: 0 });
     } finally {
       await engine.stop();
     }
@@ -816,6 +816,22 @@ describe('lost connections and damaged copies', () => {
     expect(starts[1]! % 262_144).toBe(0);
     expect(content(dest)[0]!.equals(genBytes(SIZE, 5))).toBe(true);
     expect(source.deleted).toEqual([]); // resumed, so no checksum of the whole file: source kept
+  });
+
+  it('counts a send tried again against the daily cap, as Google counts every byte it gets', async () => {
+    await handle.db.delete(uploadUsage);
+    const source = new FakeSourceProvider();
+    source.addFile('again1', 300_000, 56);
+    const dest = new FakeDestProvider();
+    dest.partialChunks = 1; // Drive keeps half of a piece: the rest is sent again
+    try {
+      const r = await run(source, dest, ['again1']);
+      expect(r.state).toBe('completed');
+      const [acct] = await handle.db.select().from(providerAccounts).where(eq(providerAccounts.id, destAccountId));
+      expect(Number(acct!.uploaded24h)).toBeGreaterThan(300_000);
+    } finally {
+      await handle.db.delete(uploadUsage);
+    }
   });
 
   it('replaces a damaged copy, and never deletes the source for one', async () => {

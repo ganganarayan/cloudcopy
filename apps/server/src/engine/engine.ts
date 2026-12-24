@@ -1165,11 +1165,18 @@ export class TransferEngine {
         if (signal.aborted || this.pausedJobs.has(file.jobId)) {
           throw new ProviderError('network', 'aborted/paused mid-file');
         }
+        // Counted against the account's daily cap as it goes (at the same time, so no wait),
+        // and whether or not the send works out: Google counts every byte it receives. It
+        // says "full" when there is no room for one more piece like this one.
+        const next = Math.min(chunk.length, Math.max(0, file.sizeBytes - offset - chunk.length));
+        const counted = this.addAccountUsage(job.destAccountId, chunk.length, next).catch(() => null);
         const result = await pace.up.run(
-          () => this.sendChunk(dest, session, chunk, offset, file, signal),
+          // A send tried again counts again.
+          () => this.sendChunk(dest, session, chunk, offset, file, signal, (b) => this.addAccountUsage(job.destAccountId, b)),
           () => chunk.length,
         );
         chunk.release();
+        const usage = await counted;
         if (Date.now() - pace.savedAt > PACE_SAVE_MS) await this.savePace(file.jobId);
         offset += chunk.length;
         progressed = true;
@@ -1184,18 +1191,12 @@ export class TransferEngine {
           destFileId = result.file.id;
           destMd5 = result.file.checksum?.value;
           this.limitHits.delete(job.destAccountId);
-          await this.addAccountUsage(job.destAccountId, chunk.length);
         } else {
-          // Count this chunk against the destination account's daily cap. If the
-          // account just crossed the cap, stop here and requeue: the file keeps
-          // its checkpoint and resumes automatically once the 24h window resets.
-          // Both go to the database at once: it is on another machine.
+          // With no room for another piece, stop here and go back in line: the file keeps
+          // its checkpoint and goes on by itself once old uploads drop out of the window.
           this.limitHits.delete(job.destAccountId);
-          const [, usage] = await Promise.all([
-            this.checkpoint(file.id, session.sessionUri, offset),
-            this.addAccountUsage(job.destAccountId, chunk.length),
-          ]);
-          if (usage.capped) {
+          await this.checkpoint(file.id, session.sessionUri, offset);
+          if (usage?.capped) {
             await this.db
               .update(jobFiles)
               .set({ state: 'pending', claimedBy: null, updatedAt: new Date() })
@@ -1296,6 +1297,16 @@ export class TransferEngine {
     original: CloudObject | null,
     signal: AbortSignal,
   ): Promise<void> {
+    // Counted against the daily cap before anything moves, so the cap is never passed.
+    const room = await this.reserveUpload(job.destAccountId, file.sizeBytes);
+    if (!room.ok) {
+      await this.db
+        .update(jobFiles)
+        .set({ state: 'pending', claimedBy: null, attempt: Math.max(0, file.attempt - 1), updatedAt: new Date() })
+        .where(eq(jobFiles.id, file.id));
+      await this.notifyCap(job.id, job.userId, job.destAccountId, room.resetAt);
+      return;
+    }
     const pace = this.paceOf(file.jobId);
     const { body, md5 } = await pace.down.run(
       // Each try asks for a fresh address: an old one may have expired.
@@ -1307,6 +1318,7 @@ export class TransferEngine {
     const rootId = file.destParentId ?? 'root';
     // A send whose answer was lost may have arrived: before sending again, look.
     let look = file.attempt > 1;
+    let sends = 0;
     const send = async (): Promise<CloudObject> => {
       const parentId = await this.folders.ensure(dest, job.destAccountId, rootId, file.destDirs);
       if (look) {
@@ -1314,6 +1326,8 @@ export class TransferEngine {
         if (there) return there;
       }
       look = true;
+      // The first send was counted above; each one after it counts again.
+      if (sends++ > 0) await this.addAccountUsage(job.destAccountId, file.sizeBytes);
       return dest.uploadWhole!({ name, parentId, size: file.sizeBytes, modified: original?.modified }, body);
     };
     const done = await pace.up.run(
@@ -1372,7 +1386,7 @@ export class TransferEngine {
         UPDATE jobs SET completed_files = completed_files + 1,
           transferred_bytes = GREATEST(0, transferred_bytes + (SELECT moved FROM f)), updated_at = now()
         WHERE id IN (SELECT job_id FROM f)
-      ), ${this.usageTail(accountId, bytes)}
+      ), ${this.usageTail(accountId, 0)}
     `);
     return this.usageResult(res.rows[0]);
   }
@@ -1382,45 +1396,73 @@ export class TransferEngine {
    * account's last 24 hours (a true rolling window) with, when that reaches the cap, the time it
    * falls back to 95% of it as the old uploads drop out of the window. Follows "WITH ... (" CTEs.
    */
-  private usageTail(accountId: string, bytes: number): SQL {
+  private usageTail(accountId: string, bytes: number, need = 0): SQL {
     const cap = this.config.engine.destDailyCapBytes;
     return sql`ins AS (
-        INSERT INTO upload_usage (account_id, bytes) VALUES (${accountId}, ${bytes}::bigint) RETURNING bytes
+        INSERT INTO upload_usage (account_id, bytes)
+        SELECT ${accountId}, ${bytes}::bigint WHERE ${bytes}::bigint > 0 RETURNING bytes
       ), r AS (
         SELECT (SELECT COALESCE(sum(u.bytes), 0) FROM upload_usage u
-                WHERE u.account_id = ${accountId} AND u.at > now() - interval '24 hours') + (SELECT bytes FROM ins) AS used
+                WHERE u.account_id = ${accountId} AND u.at > now() - interval '24 hours')
+             + (SELECT COALESCE(sum(bytes), 0) FROM ins) AS used
       )
       UPDATE provider_accounts SET
         uploaded_24h = r.used,
-        uploaded_24h_reset_at = CASE WHEN r.used < ${cap}::bigint THEN NULL ELSE COALESCE((
+        uploaded_24h_reset_at = CASE WHEN r.used + ${need}::bigint < ${cap}::bigint THEN NULL ELSE COALESCE((
           SELECT x.at + interval '24 hours' FROM (
             SELECT u.at, sum(u.bytes) OVER (ORDER BY u.at) AS cum FROM upload_usage u
             WHERE u.account_id = ${accountId} AND u.at > now() - interval '24 hours'
-          ) x WHERE x.cum >= r.used - ${Math.round(cap * 0.95)}::bigint ORDER BY x.at LIMIT 1
+          ) x WHERE x.cum >= r.used + ${need}::bigint - ${Math.round(cap * 0.95)}::bigint ORDER BY x.at LIMIT 1
         ), now() + interval '1 hour') END
       FROM r
       WHERE id = ${accountId}
       RETURNING uploaded_24h AS uploaded, uploaded_24h_reset_at AS reset_at`;
   }
 
-  private usageResult(row: Record<string, unknown> | undefined): { capped: boolean; resetAt: Date | null } {
+  /**
+   * Takes room for `bytes` in the account's last 24 hours before they are sent, only if
+   * they fit under the cap: one statement, so nothing is sent that would pass it. Two
+   * files asking at the same moment can each see the other's piece missing, by one piece
+   * at most each. Refused, the account shows when enough falls out of the window.
+   */
+  private async reserveUpload(accountId: string, bytes: number): Promise<{ ok: boolean; resetAt: Date | null }> {
+    const cap = this.config.engine.destDailyCapBytes;
+    const res = await this.db.execute(sql`
+      WITH r AS (
+        SELECT COALESCE(sum(u.bytes), 0) AS used FROM upload_usage u
+        WHERE u.account_id = ${accountId} AND u.at > now() - interval '24 hours'
+      ), ins AS (
+        INSERT INTO upload_usage (account_id, bytes)
+        SELECT ${accountId}, ${bytes}::bigint FROM r WHERE r.used + ${bytes}::bigint <= ${cap}::bigint
+        RETURNING bytes
+      )
+      SELECT (SELECT count(*) FROM ins)::int AS took
+    `);
+    if (Number(res.rows[0]?.took ?? 0) > 0) return { ok: true, resetAt: null };
+    const marked = await this.db.execute(sql`WITH ${this.usageTail(accountId, 0, bytes)}`);
+    const row = marked.rows[0];
+    return { ok: false, resetAt: row?.reset_at ? new Date(row.reset_at as string) : null };
+  }
+
+  private usageResult(row: Record<string, unknown> | undefined, need = 0): { capped: boolean; resetAt: Date | null } {
     if (!row) return { capped: false, resetAt: null };
     const resetAt = row.reset_at ? new Date(row.reset_at as string) : null;
-    const capped = Number(row.uploaded) >= this.config.engine.destDailyCapBytes && resetAt !== null && resetAt.getTime() > Date.now();
+    const capped = Number(row.uploaded) + need >= this.config.engine.destDailyCapBytes && resetAt !== null && resetAt.getTime() > Date.now();
     return { capped, resetAt };
   }
 
   /**
    * Add bytes to a destination account's rolling 24h upload counter and report
-   * whether it has now reached the daily cap. The window resets 24h after the
-   * first upload in it; an elapsed window restarts from these bytes.
+   * whether it has now reached the daily cap, or (with `need`) has no room left for that
+   * many more bytes. The window is the last 24 hours, rolling.
    */
   private async addAccountUsage(
     accountId: string,
     bytes: number,
+    need = 0,
   ): Promise<{ capped: boolean; resetAt: Date | null }> {
-    const res = await this.db.execute(sql`WITH ${this.usageTail(accountId, bytes)}`);
-    return this.usageResult(res.rows[0]);
+    const res = await this.db.execute(sql`WITH ${this.usageTail(accountId, bytes, need)}`);
+    return this.usageResult(res.rows[0], need);
   }
 
 
@@ -1585,9 +1627,11 @@ export class TransferEngine {
     offset: number,
     file: ClaimedFile,
     signal: AbortSignal,
+    countAgain: (bytes: number) => Promise<unknown> = async () => undefined,
   ): Promise<ChunkResult> {
     let sent = 0;
     let unsure = false;
+    let puts = 0;
     const take = (committed: number) => {
       if (committed < offset || committed > offset + chunk.length) {
         // Outside this chunk: the stream cannot go back, so reopen the file at the real offset.
@@ -1607,6 +1651,8 @@ export class TransferEngine {
             if (sent === chunk.length) return { done: false, committedOffset: offset + sent };
           }
           const before = sent;
+          // The first send was counted before; one tried again counts what it sends again.
+          if (puts++ > 0) await countAgain(chunk.length - sent);
           unsure = true;
           const result = await chunk.put(sent);
           if (result.done) return result;
