@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands } from './api.js';
+import { api, formatIST, formatMoney, type BillingSettings, type RouteBill, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -35,6 +35,7 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       <PasswordSection email={email} onToast={onToast} />
       {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
       {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
+      {settings.billing && <BillingSection saved={settings.billing} onToast={onToast} />}
       {settings.wake && <BandsSection saved={settings.bands} onToast={onToast} />}
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
     </div>
@@ -322,6 +323,227 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
         )}
       </form>
     </Section>
+  );
+}
+
+/** What a save read back: the bill as it stands, or why there is none yet. */
+function billStatus(bill: RouteBill): { text: string; color: string } {
+  if (bill.amount !== null) {
+    return { text: `Saved. This month so far: ${formatMoney(bill.amount, bill.currency)}${bill.note ? ` (${bill.note})` : ''}.`, color: 'text-emerald-400' };
+  }
+  return { text: `Saved. ${bill.note ?? 'No figures yet'}.`, color: 'text-amber-400' };
+}
+
+function Status({ status }: { status: { text: string; color: string } | null }) {
+  return status ? (
+    <p role="status" className={`text-sm ${status.color}`}>
+      {status.text}
+    </p>
+  ) : null;
+}
+
+function SavedHint({ mask, empty }: { mask: string | null | undefined; empty: string }) {
+  return mask ? (
+    <>
+      Saved: <span className="font-mono text-slate-200">{mask}</span>. Leave the field empty to keep it.
+    </>
+  ) : (
+    <>{empty}</>
+  );
+}
+
+/**
+ * Where each route's monthly bill is read, for the "This month" line on the route cards: Google's
+ * BigQuery billing export, an Oracle Cloud API key and a Cloudflare API token.
+ */
+function BillingSection({ saved, onToast }: SectionProps & { saved: BillingSettings }) {
+  const [billing, setBilling] = useState(saved);
+  return (
+    <Section
+      title="Billing"
+      text="What each route costs this month, read from the provider's own billing and shown on the route cards of a transfer split by size. Figures are read again about once an hour."
+    >
+      <GoogleBilling billing={billing} onSaved={setBilling} onToast={onToast} />
+      <OracleBilling billing={billing} onSaved={setBilling} onToast={onToast} />
+      <CloudflareBilling billing={billing} onSaved={setBilling} onToast={onToast} />
+    </Section>
+  );
+}
+
+type BillingFormProps = SectionProps & { billing: BillingSettings; onSaved: (b: BillingSettings) => void };
+
+function useBillingSave(onSaved: (b: BillingSettings) => void, onToast: (m: string) => void) {
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<{ text: string; color: string } | null>(null);
+  const run = async (save: () => Promise<{ billing: BillingSettings; bill: RouteBill }>, after: () => void) => {
+    setBusy(true);
+    setStatus(null);
+    try {
+      const r = await save();
+      onSaved(r.billing);
+      after();
+      setStatus(billStatus(r.bill));
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, status, run };
+}
+
+function GoogleBilling({ billing, onSaved, onToast }: BillingFormProps) {
+  const g = billing.google;
+  const [table, setTable] = useState(g.table);
+  const [project, setProject] = useState(g.project);
+  const [key, setKey] = useState('');
+  const { busy, status, run } = useBillingSave(onSaved, onToast);
+  const submit = (e: FormEvent, useWakeKey = false) => {
+    e.preventDefault();
+    void run(
+      () => api.saveBillingGoogle({ table: table.trim(), project: project.trim(), key: key.trim() || undefined, useWakeKey }),
+      () => setKey(''),
+    );
+  };
+  const using = g.keyEmail ?? g.wakeKeyEmail;
+  return (
+    <form onSubmit={submit} className="space-y-3 border-t border-slate-800 pt-4">
+      <h4 className="font-medium text-slate-200">Google Cloud</h4>
+      <Labelled label="BigQuery billing table" hint="project.dataset.table of the standard usage cost export">
+        <input className={input} required autoComplete="off" value={table} onChange={(e) => setTable(e.target.value)} />
+      </Labelled>
+      <Labelled label="Project of the transfer machine" hint="Only its Compute Engine and Networking costs are counted.">
+        <input className={input} required autoComplete="off" value={project} onChange={(e) => setProject(e.target.value)} />
+      </Labelled>
+      <Labelled
+        label="Service account key (optional)"
+        hint={
+          g.keyEmail ? (
+            <SavedHint mask={g.keyMask} empty="" />
+          ) : using ? (
+            `Empty: the Google Cloud machine's key is used (${using}). It needs BigQuery Data Viewer and BigQuery Job User.`
+          ) : (
+            'Paste a key with BigQuery Data Viewer and BigQuery Job User, or save the Google Cloud machine key above.'
+          )
+        }
+      >
+        <PasswordInput
+          className={input}
+          name="billing-google-key"
+          autoComplete="off"
+          placeholder={g.keyEmail ? 'Paste a new key to replace it' : 'The whole JSON key file'}
+          value={key}
+          onChange={(e) => setKey(e.target.value)}
+        />
+      </Labelled>
+      <div className="flex flex-wrap gap-3">
+        <button className={save} disabled={busy}>
+          {busy ? 'Reading the bill…' : 'Save and read'}
+        </button>
+        {g.keyEmail && g.wakeKeyEmail && (
+          <button type="button" className="px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600" disabled={busy} onClick={(e) => submit(e, true)}>
+            Use the machine's key instead
+          </button>
+        )}
+      </div>
+      <Status status={status} />
+    </form>
+  );
+}
+
+function OracleBilling({ billing, onSaved, onToast }: BillingFormProps) {
+  const o = billing.oracle;
+  const [tenancy, setTenancy] = useState(o?.tenancy ?? '');
+  const [user, setUser] = useState(o?.user ?? '');
+  const [fingerprint, setFingerprint] = useState(o?.fingerprint ?? '');
+  const [region, setRegion] = useState(o?.region ?? '');
+  const [key, setKey] = useState('');
+  const { busy, status, run } = useBillingSave(onSaved, onToast);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    void run(
+      () =>
+        api.saveBillingOracle({
+          tenancy: tenancy.trim(),
+          user: user.trim(),
+          fingerprint: fingerprint.trim(),
+          region: region.trim(),
+          key: key.trim() || undefined,
+        }),
+      () => setKey(''),
+    );
+  };
+  return (
+    <form onSubmit={submit} className="space-y-3 border-t border-slate-800 pt-4">
+      <h4 className="font-medium text-slate-200">Oracle Cloud</h4>
+      <p className="text-sm text-slate-400">
+        From Profile, API keys, Add API key: Oracle shows these values in the configuration file preview after the key is added.
+      </p>
+      <Labelled label="Tenancy OCID">
+        <input className={input} required autoComplete="off" placeholder="ocid1.tenancy.oc1.." value={tenancy} onChange={(e) => setTenancy(e.target.value)} />
+      </Labelled>
+      <Labelled label="User OCID">
+        <input className={input} required autoComplete="off" placeholder="ocid1.user.oc1.." value={user} onChange={(e) => setUser(e.target.value)} />
+      </Labelled>
+      <Labelled label="Fingerprint">
+        <input className={input} required autoComplete="off" value={fingerprint} onChange={(e) => setFingerprint(e.target.value)} />
+      </Labelled>
+      <Labelled label="Home region" hint="For example ap-mumbai-1">
+        <input className={input} required autoComplete="off" value={region} onChange={(e) => setRegion(e.target.value)} />
+      </Labelled>
+      <Labelled label="Private key" hint={<SavedHint mask={o?.keyMask} empty="The whole .pem file you downloaded, from BEGIN to END." />}>
+        <PasswordInput
+          className={input}
+          name="billing-oracle-key"
+          autoComplete="off"
+          required={!o}
+          placeholder={o ? 'Paste a new key to replace it' : ''}
+          value={key}
+          onChange={(e) => setKey(e.target.value)}
+        />
+      </Labelled>
+      <button className={save} disabled={busy}>
+        {busy ? 'Reading the bill…' : 'Save and read'}
+      </button>
+      <Status status={status} />
+    </form>
+  );
+}
+
+function CloudflareBilling({ billing, onSaved, onToast }: BillingFormProps) {
+  const c = billing.cloudflare;
+  const [accountId, setAccountId] = useState(c?.accountId ?? '');
+  const [token, setToken] = useState('');
+  const { busy, status, run } = useBillingSave(onSaved, onToast);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    void run(() => api.saveBillingCloudflare({ accountId: accountId.trim(), token: token.trim() || undefined }), () => setToken(''));
+  };
+  return (
+    <form onSubmit={submit} className="space-y-3 border-t border-slate-800 pt-4">
+      <h4 className="font-medium text-slate-200">Cloudflare</h4>
+      <Labelled label="Account ID" hint="Of the account that runs the Worker: 32 letters and digits, on the Workers overview.">
+        <input className={input} required autoComplete="off" value={accountId} onChange={(e) => setAccountId(e.target.value)} />
+      </Labelled>
+      <Labelled
+        label="API token"
+        hint={<SavedHint mask={c?.tokenMask} empty="A token with Account Analytics: Read and Billing: Read on that account." />}
+      >
+        <PasswordInput
+          className={input}
+          name="billing-cloudflare-token"
+          autoComplete="off"
+          required={!c}
+          placeholder={c ? 'Paste a new token to replace it' : ''}
+          value={token}
+          onChange={(e) => setToken(e.target.value)}
+        />
+      </Labelled>
+      <button className={save} disabled={busy}>
+        {busy ? 'Reading the bill…' : 'Save and read'}
+      </button>
+      <Status status={status} />
+    </form>
   );
 }
 

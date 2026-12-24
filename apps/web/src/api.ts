@@ -72,6 +72,24 @@ export interface RouteCard {
   completedFiles: number;
   failedFiles: number;
   transferredBytes: number;
+  /** This month's bill from the route's provider; only for the super admin. */
+  billing: RouteBill | null;
+}
+
+/** What one route's provider bills this month so far. amount is null when it cannot be told, with note saying why. */
+export interface RouteBill {
+  amount: number | null;
+  currency: string | null;
+  /** YYYY-MM-DD */
+  periodStart: string;
+  asOf: string | null;
+  note: string | null;
+}
+
+export interface BillingSettings {
+  google: { table: string; project: string; keyEmail: string | null; keyMask: string | null; wakeKeyEmail: string | null };
+  oracle: { tenancy: string; user: string; fingerprint: string; region: string; keyMask: string } | null;
+  cloudflare: { accountId: string; tokenMask: string } | null;
 }
 
 export interface CapInfo {
@@ -169,6 +187,8 @@ export interface Settings {
   wake: { google: WakeSettings | null } | null;
   /** Only for the super admin. The secret itself never leaves the server. */
   cloudflare: CloudflareSettings | null;
+  /** Only for the super admin. Where each route's bill is read; keys and tokens never leave the server. */
+  billing: BillingSettings | null;
   /** Where "All three, by file size" divides a transfer. */
   bands: SplitBands;
 }
@@ -302,6 +322,12 @@ export const api = {
     putJson('/settings/cloudflare', input).then((r) => json<{ cloudflare: CloudflareSettings; status: string }>(r)),
   saveWake: (input: { project: string; zone: string; instance: string; key?: string }) =>
     putJson('/settings/wake/google', input).then((r) => json<{ wake: WakeSettings; status: string }>(r)),
+  saveBillingGoogle: (input: { table: string; project: string; key?: string; useWakeKey?: boolean }) =>
+    putJson('/settings/billing/google', input).then((r) => json<{ billing: BillingSettings; bill: RouteBill }>(r)),
+  saveBillingOracle: (input: { tenancy: string; user: string; fingerprint: string; region: string; key?: string }) =>
+    putJson('/settings/billing/oracle', input).then((r) => json<{ billing: BillingSettings; bill: RouteBill }>(r)),
+  saveBillingCloudflare: (input: { accountId: string; token?: string }) =>
+    putJson('/settings/billing/cloudflare', input).then((r) => json<{ billing: BillingSettings; bill: RouteBill }>(r)),
   saveBands: (bands: SplitBands) => putJson('/settings/bands', bands).then((r) => json<{ bands: SplitBands }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>
     putJson('/settings/limits', { maxFiles, dailyCapGb })
@@ -413,6 +439,20 @@ export const api = {
 export function formatIST(iso: string): string {
   const t = new Date(new Date(iso).getTime() + 330 * 60_000).toISOString();
   return `${t.slice(8, 10)}-${t.slice(5, 7)}-${t.slice(0, 4)} ${t.slice(11, 16)}`;
+}
+
+/** DD-MM-YYYY of a YYYY-MM-DD day. */
+export function formatDay(day: string): string {
+  return `${day.slice(8, 10)}-${day.slice(5, 7)}-${day.slice(0, 4)}`;
+}
+
+/** An amount of money, always in Indian digit grouping, with the provider's currency. */
+export function formatMoney(amount: number, currency: string | null): string {
+  try {
+    return new Intl.NumberFormat('en-IN', { style: 'currency', currency: currency ?? 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} ${currency ?? ''}`.trim();
+  }
 }
 
 export function formatBytes(n: number): string {

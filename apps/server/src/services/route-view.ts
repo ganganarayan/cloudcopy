@@ -1,5 +1,6 @@
 import { SPLIT_ROUTES, type SplitRoute } from '../engine/route-bands.js';
 import { SERVER_LABELS } from './transfer-servers.service.js';
+import type { RouteBill } from './billing.service.js';
 
 /** What the files a route took of one transfer came to, from job_files grouped by carried_by. */
 export interface RouteCount {
@@ -26,6 +27,8 @@ export interface RouteCard {
   completedFiles: number;
   failedFiles: number;
   transferredBytes: number;
+  /** This month's bill from the route's provider. Only for the super admin; null for others. */
+  billing: RouteBill | null;
 }
 
 const ENDED = new Set(['completed', 'failed', 'cancelled']);
@@ -42,6 +45,7 @@ export function routeCards(input: {
   counts: RouteCount[];
   live: Partial<Record<string, { speedBps: number; activeFiles: number; downloadBps?: number | null; uploadBps?: number | null }>>;
   limitUntil: string | null;
+  billing?: Partial<Record<SplitRoute, RouteBill>>;
 }): RouteCard[] {
   const routes = SPLIT_ROUTES.filter((r) => r !== 'cloudflare' || input.cloudflareTakesPart);
   // Google first: the order of the picker, big to small.
@@ -67,6 +71,7 @@ export function routeCards(input: {
       completedFiles: c?.completedFiles ?? 0,
       failedFiles: c?.failedFiles ?? 0,
       transferredBytes: c?.transferredBytes ?? 0,
+      billing: input.billing?.[route] ?? null,
     };
   });
 }

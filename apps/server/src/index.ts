@@ -20,6 +20,7 @@ import { listenSignals, sendSignals, type NewsSignal, type WorkSignal } from './
 import { startWorker } from './worker.js';
 import { ServerWake } from './services/server-wake.service.js';
 import { CloudflareRoute } from './services/cloudflare.service.js';
+import { BillingService } from './services/billing.service.js';
 import { CLOUDFLARE_FILES_AT_ONCE, CloudflareRunner } from './cloudflare-runner.js';
 
 // The same program in two roles. With TRANSFER_SERVER set it carries transfers and nothing else.
@@ -137,6 +138,7 @@ async function runApp(): Promise<void> {
   // listening otherwise lets the app sleep (Railway's serverless setting): the listening
   // connection's pings would keep it awake. Everything also stays in the database.
   const wake = new ServerWake(config, db, log, !remote);
+  const billing = new BillingService(config, db, () => wake.serviceKey('google'));
   let stopNews: (() => Promise<void>) | null = null;
   let usedAt = Date.now();
   const listenNews = () => {
@@ -157,7 +159,7 @@ async function runApp(): Promise<void> {
     void stop().catch(() => {});
   }, 60_000);
   idle.unref();
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, cloudflare, cloudflareRunner, onUse: listenNews });
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, cloudflare, billing, cloudflareRunner, onUse: listenNews });
   listenNews();
   const stopListening = async () => {
     clearInterval(idle);

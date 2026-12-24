@@ -29,14 +29,14 @@ export function parseServiceKey(text: string): ServiceKey | null {
   }
 }
 
-/** A short-lived access token for the Compute Engine API, signed with the key itself. */
-async function accessToken(key: ServiceKey): Promise<string> {
+/** A short-lived access token for a Google API (Compute Engine by default), signed with the key itself. */
+export async function accessToken(key: ServiceKey, scope = 'https://www.googleapis.com/auth/compute'): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const head = b64(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claims = b64(
     JSON.stringify({
       iss: key.client_email,
-      scope: 'https://www.googleapis.com/auth/compute',
+      scope,
       aud: 'https://oauth2.googleapis.com/token',
       iat: now,
       exp: now + 600,

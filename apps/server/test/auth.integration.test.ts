@@ -1,5 +1,6 @@
 import { ServerWake } from '../src/services/server-wake.service.js';
 import { CloudflareRoute } from '../src/services/cloudflare.service.js';
+import { BillingService } from '../src/services/billing.service.js';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,7 +85,7 @@ beforeAll(async () => {
   const registry = new ProviderRegistry(config);
   const index = new FileIndex(handle.db, registry, log);
   app = await buildServer({
-    index, files: new FilesService(handle.db, index, registry, log), wake: new ServerWake(config, handle.db, log, true), cloudflare: new CloudflareRoute(config, handle.db),
+    index, files: new FilesService(handle.db, index, registry, log), wake: new ServerWake(config, handle.db, log, true), cloudflare: new CloudflareRoute(config, handle.db), billing: new BillingService(config, handle.db, async () => null),
     config, db: handle.db, log, events, flags: new FlagsService(handle.db), metrics,
     accounts: new ProviderAccountService(config, handle.db),
     engine: new TransferEngine(config, handle.db, log, events, bus, metrics),

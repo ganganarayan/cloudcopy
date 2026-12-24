@@ -3,8 +3,10 @@ import {
   allUnits,
   api,
   formatBytes,
+  formatDay,
   formatDuration,
   formatIST,
+  formatMoney,
   formatSpeed,
   PROVIDER_NAMES,
   SERVER_NAMES,
@@ -13,6 +15,7 @@ import {
   type ConflictAction,
   type Job,
   type JobFile,
+  type RouteBill,
   type RouteCard,
   type RouteRuns,
 } from './api.js';
@@ -310,10 +313,27 @@ function RouteCards({ routes }: { routes: RouteCard[] }) {
             </dd>
             <dt className="text-slate-400">Transferred</dt>
             <dd title={allUnits(r.transferredBytes)}>{formatBytes(r.transferredBytes)}</dd>
+            {r.billing && <BillRow bill={r.billing} />}
           </dl>
         </li>
       ))}
     </ul>
+  );
+}
+
+/** What the route's provider bills this month so far, from its own billing; a dash and the reason when it cannot be told. */
+function BillRow({ bill }: { bill: RouteBill }) {
+  const since = `Since ${formatDay(bill.periodStart)}${bill.asOf ? `, as of ${formatIST(bill.asOf)}` : ''}`;
+  return (
+    <>
+      <dt className="text-slate-400">This month</dt>
+      <dd title={since}>
+        {bill.amount === null ? '-' : formatMoney(bill.amount, bill.currency)}
+        {(bill.note || bill.amount !== null) && (
+          <span className="block text-xs text-slate-500">{bill.amount === null ? bill.note : (bill.note ?? since)}</span>
+        )}
+      </dd>
+    </>
   );
 }
 

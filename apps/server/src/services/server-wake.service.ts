@@ -140,6 +140,12 @@ export class ServerWake {
     return { view: (await this.view(kind))!, status };
   }
 
+  /** The saved key of a server's machine, for the billing export, which may use the same service account. */
+  async serviceKey(kind: TransferServer): Promise<ServiceKey | null> {
+    const s = await this.saved(kind);
+    return s ? this.open(s) : null;
+  }
+
   private open(s: Saved): ServiceKey {
     return JSON.parse(openSecret(Buffer.from(s.sealed, 'base64'), this.secretKey).toString('utf8')) as ServiceKey;
   }

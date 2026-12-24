@@ -31,6 +31,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       limits: admin ? settings.limits() : null,
       wake: admin ? { google: await ctx.wake.view('google') } : null,
       cloudflare: admin ? await ctx.cloudflare.view() : null,
+      billing: admin ? await ctx.billing.view() : null,
       bands: settings.bands(),
     };
   });
@@ -102,6 +103,67 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     } catch (err) {
       return bad(reply, (err as Error).message);
     }
+  });
+
+  // Where each route's bill is read: Google's BigQuery billing export, Oracle's Usage API, Cloudflare's billing.
+  const billed = async (reply: FastifyReply, save: () => Promise<unknown>) => {
+    try {
+      const bill = await save();
+      return { billing: await ctx.billing.view(), bill };
+    } catch (err) {
+      return bad(reply, (err as Error).message);
+    }
+  };
+
+  app.put('/settings/billing/google', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({
+        table: z.string().trim().regex(/^[\w-]+\.[\w-]+\.[\w-]+$/),
+        project: z.string().trim().regex(/^[a-z][a-z0-9-]{4,62}$/),
+        /** Left out to keep the saved one. */
+        key: z.string().trim().max(10_000).optional(),
+        /** Go back to the Google Cloud machine's key. */
+        useWakeKey: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!b.success) return bad(reply, 'Enter the table as project.dataset.table and the project ID as Google Cloud shows them');
+    return billed(reply, () => ctx.billing.saveGoogle({ ...b.data, key: b.data.key || undefined }, req.user.id));
+  });
+
+  app.put('/settings/billing/oracle', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({
+        tenancy: z.string().trim().regex(/^ocid1\.tenancy\.[\w.-]+$/),
+        user: z.string().trim().regex(/^ocid1\.user\.[\w.-]+$/),
+        fingerprint: z.string().trim().regex(/^([0-9a-f]{2}:){15}[0-9a-f]{2}$/i),
+        region: z.string().trim().regex(/^[a-z]{2}-[a-z]+-\d$/),
+        /** Left out to keep the saved one. */
+        key: z.string().trim().max(10_000).optional(),
+      })
+      .safeParse(req.body);
+    if (!b.success) {
+      const field = String(b.error.issues[0]?.path[0] ?? '');
+      const why: Record<string, string> = {
+        tenancy: 'The tenancy OCID starts with ocid1.tenancy.',
+        user: 'The user OCID starts with ocid1.user.',
+        fingerprint: 'The fingerprint is 16 pairs like 12:34:ab:...',
+        region: 'The region looks like ap-mumbai-1',
+      };
+      return bad(reply, why[field] ?? 'These Oracle Cloud details are not valid');
+    }
+    return billed(reply, () => ctx.billing.saveOracle({ ...b.data, key: b.data.key || undefined }, req.user.id));
+  });
+
+  app.put('/settings/billing/cloudflare', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({
+        accountId: z.string().trim().regex(/^[0-9a-f]{32}$/),
+        /** Left out to keep the saved one. */
+        token: z.string().trim().regex(/^[\w-]{20,200}$/).optional(),
+      })
+      .safeParse(req.body);
+    if (!b.success) return bad(reply, 'The account ID is 32 letters and digits; paste the whole API token');
+    return billed(reply, () => ctx.billing.saveCloudflare({ accountId: b.data.accountId, token: b.data.token || undefined }, req.user.id));
   });
 
   // Where "All three, by file size" divides a transfer between Cloudflare, Oracle and Google.
