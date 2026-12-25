@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, formatMoney, type BillingSettings, type RouteBill, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands } from './api.js';
+import { api, formatIST, formatMoney, type BillingSettings, type RouteBill, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands, type MailSettings } from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -33,6 +33,7 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       <DefaultsSection saved={settings.transferDefaults} onToast={onToast} onDefaults={onDefaults} />
       <McpSection onToast={onToast} />
       <PasswordSection email={email} onToast={onToast} />
+      {settings.canSetMail && <MailSection saved={settings.mail} email={email} onToast={onToast} />}
       {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
       {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
       {settings.billing && <BillingSection saved={settings.billing} onToast={onToast} />}
@@ -583,6 +584,94 @@ function BandsSection({ saved, onToast }: SectionProps & { saved: SplitBands }) 
         <button className={save} disabled={busy}>
           {busy ? 'Saving…' : 'Save size limits'}
         </button>
+      </form>
+    </Section>
+  );
+}
+
+function MailSection({ saved, email, onToast }: SectionProps & { saved: MailSettings | null; email: string }) {
+  const [mail, setMail] = useState(saved);
+  const [host, setHost] = useState(saved?.host ?? 'smtp.zeptomail.in');
+  const [port, setPort] = useState(String(saved?.port ?? 465));
+  const [user, setUser] = useState(saved?.user ?? '');
+  const [pass, setPass] = useState('');
+  const [from, setFrom] = useState(saved?.from ?? '');
+  const [testTo, setTestTo] = useState(email);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (work: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await work();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    void run(async () => {
+      const r = await api.saveMail({ host, port: Number(port), user, from, pass: pass || undefined, testTo });
+      setMail(r.mail);
+      setPass('');
+      onToast(`Email saved. A test email was sent to ${testTo}.`);
+    });
+  };
+  const remove = () =>
+    void run(async () => {
+      await api.removeMail();
+      setMail(null);
+      onToast('Email removed. Codes go to the server log again.');
+    });
+  return (
+    <Section
+      title="Email (SMTP)"
+      text="Sends the one-time code when someone forgets their password. The same SMTP login works in all your apps; only the From address changes."
+    >
+      <form onSubmit={submit} className="space-y-4">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Labelled label="SMTP host">
+            <input className={input} required value={host} onChange={(e) => setHost(e.target.value)} />
+          </Labelled>
+          <Labelled label="Port" hint="465 or 587">
+            <input className={input} type="number" required min={1} max={65535} value={port} onChange={(e) => setPort(e.target.value)} />
+          </Labelled>
+          <Labelled label="Username" hint="As your mail service gives it: emailapikey for ZeptoMail, the full address for a mailbox.">
+            <input className={input} required autoComplete="off" value={user} onChange={(e) => setUser(e.target.value)} />
+          </Labelled>
+          <Labelled label="Password or token" hint={mail?.passMask ? `Saved: ${mail.passMask}. Leave empty to keep it.` : undefined}>
+            <PasswordInput
+              className="bg-slate-800 border border-slate-700 rounded px-3 py-2"
+              autoComplete="new-password"
+              required={!mail}
+              value={pass}
+              onChange={(e) => setPass(e.target.value)}
+            />
+          </Labelled>
+          <Labelled label="From address" hint="Any address on a domain verified with the mail service.">
+            <input className={input} required placeholder="Cloud Copy <support@yourdomain.com>" value={from} onChange={(e) => setFrom(e.target.value)} />
+          </Labelled>
+          <Labelled label="Send the test email to">
+            <input className={input} type="email" required value={testTo} onChange={(e) => setTestTo(e.target.value)} />
+          </Labelled>
+        </div>
+        {error && (
+          <p role="alert" className="text-sm text-red-400">
+            {error}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-3">
+          <button className={save} disabled={busy}>
+            {busy ? 'Sending a test…' : 'Test and save'}
+          </button>
+          {mail && (
+            <button type="button" className="px-4 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 disabled:opacity-40" disabled={busy} onClick={remove}>
+              Remove
+            </button>
+          )}
+        </div>
       </form>
     </Section>
   );

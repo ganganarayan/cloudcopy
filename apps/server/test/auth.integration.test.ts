@@ -18,6 +18,7 @@ import { LogService } from '../src/services/log.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { FlagsService } from '../src/services/flags.service.js';
 import { ProviderAccountService } from '../src/services/provider-account.service.js';
+import { MailService } from '../src/services/mail.service.js';
 import { SettingsService } from '../src/services/settings.service.js';
 import { AuthService } from '../src/services/auth.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
@@ -89,7 +90,7 @@ beforeAll(async () => {
     config, db: handle.db, log, events, flags: new FlagsService(handle.db), metrics,
     accounts: new ProviderAccountService(config, handle.db),
     engine: new TransferEngine(config, handle.db, log, events, bus, metrics),
-    bus, auth, settings: new SettingsService(config, handle.db),
+    bus, auth, settings: new SettingsService(config, handle.db), mail: new MailService(config, handle.db),
   });
 });
 
@@ -196,6 +197,49 @@ describe('super admin and logins', () => {
       vi.restoreAllMocks();
     }
     await auth.setPassword(ownerId, admin.password, cookie.split('=')[1]!);
+  });
+
+  it('emails the code once an SMTP login is saved, whatever the login name is', async () => {
+    const at = '10.0.0.7';
+    const sent: { user: string; pass: string; from: string; to: string; text: string }[] = [];
+    let fails = false;
+    const mail = new MailService(config, handle.db, async (smtp, m) => {
+      if (fails) throw new Error('535 refused');
+      sent.push({ user: smtp.user, pass: smtp.pass, from: m.from, to: m.to, text: m.text });
+    });
+    const console_ = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const was = app.ctx.mail;
+    app.ctx.mail = mail;
+    try {
+      const details = { host: 'smtp.example.com', port: 465, user: 'emailapikey', from: 'Cloud Copy <support@any-domain.example>', testTo: 'me@example.com' };
+      const put = (payload: object, c = cookie) =>
+        app.inject({ method: 'PUT', url: '/api/v1/settings/mail', payload, headers: { cookie: c }, remoteAddress: at });
+      expect((await put({ ...details, pass: 'a-long-secret-token' }, '')).statusCode).toBe(401);
+      expect((await put(details)).statusCode).toBe(400); // no password yet
+      fails = true;
+      expect((await put({ ...details, pass: 'wrong' })).json().message).toContain('535 refused');
+      expect(await mail.configured()).toBe(false); // a failed test saves nothing
+      fails = false;
+      const ok = await put({ ...details, pass: 'a-long-secret-token' });
+      expect(ok.statusCode).toBe(200);
+      expect(ok.body).not.toContain('a-long-secret-token');
+      expect(sent[0]).toMatchObject({ user: 'emailapikey', from: details.from, to: 'me@example.com' });
+      expect((await put({ ...details, port: 587 })).statusCode).toBe(200); // keeps the saved password
+      expect(sent[1]!.pass).toBe('a-long-secret-token');
+
+      expect((await post('/auth/forgot', { email: 'nobody@example.com' }, at)).json()).toEqual({ ok: true, byEmail: true });
+      expect((await post('/auth/forgot', { email: admin.email }, at)).json()).toEqual({ ok: true, byEmail: true });
+      await vi.waitFor(() => expect(sent).toHaveLength(3));
+      expect(sent[2]).toMatchObject({ to: admin.email, text: expect.stringMatching(/[0-9a-f]{20}/) });
+      expect(console_).not.toHaveBeenCalled();
+      fails = true;
+      await post('/auth/forgot', { email: admin.email }, at);
+      await vi.waitFor(() => expect(console_).toHaveBeenCalledTimes(1)); // still reachable when email is down
+    } finally {
+      await mail.remove();
+      app.ctx.mail = was;
+      vi.restoreAllMocks();
+    }
   });
 
   it('stops guessing after 10 failures from one address', async () => {

@@ -18,6 +18,7 @@ import { LogService } from '../src/services/log.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { FlagsService } from '../src/services/flags.service.js';
 import { ProviderAccountService } from '../src/services/provider-account.service.js';
+import { MailService } from '../src/services/mail.service.js';
 import { SettingsService } from '../src/services/settings.service.js';
 import { AuthService } from '../src/services/auth.service.js';
 import { FileIndex } from '../src/services/file-index.service.js';
@@ -88,7 +89,7 @@ beforeAll(async () => {
   cookie = `cc_session=${await auth.startSession(userId)}`;
   app = await buildServer({
     config, db, log, events, flags: new FlagsService(db), metrics, accounts: new ProviderAccountService(config, db),
-    engine, bus, auth, settings: new SettingsService(config, db), index, files: new FilesService(db, index, registry, log), wake: new ServerWake(config, db, log, true), cloudflare: new CloudflareRoute(config, db), billing: new BillingService(config, db, async () => null),
+    engine, bus, auth, settings: new SettingsService(config, db), mail: new MailService(config, db), index, files: new FilesService(db, index, registry, log), wake: new ServerWake(config, db, log, true), cloudflare: new CloudflareRoute(config, db), billing: new BillingService(config, db, async () => null),
   });
 });
 

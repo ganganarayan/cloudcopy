@@ -173,6 +173,7 @@ function AuthForm({ mode, onDone }: { mode: Exclude<Mode, 'forgot'>; onDone: (us
 /** Step 1 asks for a one-time code, step 2 uses it to choose a new password. */
 function ForgotForm({ onDone }: { onDone: (user: User) => void }) {
   const [email, setEmail] = useState<string | null>(null);
+  const [byEmail, setByEmail] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -184,7 +185,7 @@ function ForgotForm({ onDone }: { onDone: (user: User) => void }) {
     setError(null);
     try {
       if (email === null) {
-        await api.forgotPassword(get('email'));
+        setByEmail((await api.forgotPassword(get('email'))).byEmail ?? false);
         setEmail(get('email'));
       } else {
         onDone(await api.resetPassword({ email, code: get('code'), password: get('password') }));
@@ -203,14 +204,16 @@ function ForgotForm({ onDone }: { onDone: (user: User) => void }) {
           <h1 className="text-lg font-semibold">{email === null ? 'Forgot password' : 'Choose a new password'}</h1>
           {email === null ? (
             <>
-              <p className="text-sm text-slate-400">You get a one-time code from the owner of Cloud Copy, then choose a new password.</p>
+              <p className="text-sm text-slate-400">You get a one-time code, then choose a new password.</p>
               <Field key="email" name="email" label="Email" type="email" autoComplete="username" />
             </>
           ) : (
             <>
               <p role="status" className="text-sm text-slate-400">
-                If {email} has an account, a one-time code is now in the server log, where the owner of Cloud Copy can read it. It
-                works once, for 30 minutes.
+                {byEmail
+                  ? `If ${email} has an account, a one-time code is on its way to that inbox. Look in spam too.`
+                  : `If ${email} has an account, a one-time code is now in the server log, where the owner of Cloud Copy can read it.`}{' '}
+                It works once, for 30 minutes.
               </p>
               <Field key="code" name="code" label="One-time code" autoComplete="off" />
               <Field name="password" label="New password (at least 12 characters)" type="password" autoComplete="new-password" minLength={12} />

@@ -16,6 +16,7 @@ import { LogService } from '../src/services/log.service.js';
 import { EventService } from '../src/services/event.service.js';
 import { FlagsService } from '../src/services/flags.service.js';
 import { ProviderAccountService } from '../src/services/provider-account.service.js';
+import { MailService } from '../src/services/mail.service.js';
 import { SettingsService } from '../src/services/settings.service.js';
 import { AuthService } from '../src/services/auth.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
@@ -151,7 +152,7 @@ describe('http server', () => {
       engine,
       bus,
       auth: new AuthService(config, handle.db),
-      settings: new SettingsService(config, handle.db),
+      settings: new SettingsService(config, handle.db), mail: new MailService(config, handle.db),
     });
 
     const health = await app.inject({ method: 'GET', url: '/healthz' });

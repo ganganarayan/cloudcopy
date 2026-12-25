@@ -33,6 +33,8 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       cloudflare: admin ? await ctx.cloudflare.view() : null,
       billing: admin ? await ctx.billing.view() : null,
       bands: settings.bands(),
+      mail: admin ? await ctx.mail.view() : null,
+      canSetMail: admin,
     };
   });
 
@@ -63,6 +65,34 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     ctx.engine.settingsChanged();
     ctx.log.info('auth', 'Google client settings saved', { by: req.user.id });
     return { google: settings.google(), check: await settings.checkGoogle() };
+  });
+
+  // The SMTP login that emails codes for a forgotten password. Tested with a real email before it is saved.
+  app.put('/settings/mail', superAdminOnly, async (req, reply) => {
+    const b = z
+      .object({
+        host: z.string().trim().regex(/^[\w.-]{3,253}$/),
+        port: z.number().int().min(1).max(65_535),
+        user: z.string().trim().min(1).max(200),
+        from: z.string().trim().min(3).max(300),
+        /** Left out to keep the saved one. */
+        pass: z.string().trim().min(1).max(2000).optional(),
+        testTo: z.string().trim().email(),
+      })
+      .safeParse(req.body);
+    if (!b.success) return bad(reply, 'Enter the SMTP host, port, username, From address and an address for the test email');
+    try {
+      const mail = await ctx.mail.save(b.data, req.user.id);
+      ctx.log.info('system', 'email settings saved', { by: req.user.id });
+      return { mail };
+    } catch (err) {
+      return bad(reply, (err as Error).message);
+    }
+  });
+  app.delete('/settings/mail', superAdminOnly, async (req) => {
+    await ctx.mail.remove();
+    ctx.log.info('system', 'email settings removed', { by: req.user.id });
+    return { mail: null };
   });
 
   // Where the Google Cloud machine is, and a key that may turn it on.

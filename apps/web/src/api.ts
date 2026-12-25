@@ -191,6 +191,16 @@ export interface Settings {
   billing: BillingSettings | null;
   /** Where "All three, by file size" divides a transfer. */
   bands: SplitBands;
+  /** Only for the super admin. The password itself never leaves the server. */
+  mail: MailSettings | null;
+  canSetMail: boolean;
+}
+export interface MailSettings {
+  host: string;
+  port: number;
+  user: string;
+  from: string;
+  passMask: string | null;
 }
 /** Up to smallMb: Cloudflare. Over bigMb: Google. Oracle in between. */
 export interface SplitBands {
@@ -328,6 +338,9 @@ export const api = {
     putJson('/settings/billing/oracle', input).then((r) => json<{ billing: BillingSettings; bill: RouteBill }>(r)),
   saveBillingCloudflare: (input: { accountId: string; token?: string }) =>
     putJson('/settings/billing/cloudflare', input).then((r) => json<{ billing: BillingSettings; bill: RouteBill }>(r)),
+  saveMail: (input: { host: string; port: number; user: string; from: string; pass?: string; testTo: string }) =>
+    putJson('/settings/mail', input).then((r) => json<{ mail: MailSettings }>(r)),
+  removeMail: () => fetch(`${base}/settings/mail`, { method: 'DELETE' }).then((r) => json(r)),
   saveBands: (bands: SplitBands) => putJson('/settings/bands', bands).then((r) => json<{ bands: SplitBands }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>
     putJson('/settings/limits', { maxFiles, dailyCapGb })
@@ -355,7 +368,7 @@ export const api = {
     postJson('/auth/setup', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
   signUp: (input: { displayName: string; email: string; password: string }) =>
     postJson('/auth/signup', input).then((r) => json<{ ok: boolean }>(r)),
-  forgotPassword: (email: string) => postJson('/auth/forgot', { email }).then((r) => json<{ ok: boolean }>(r)),
+  forgotPassword: (email: string) => postJson('/auth/forgot', { email }).then((r) => json<{ ok: boolean; byEmail?: boolean }>(r)),
   resetPassword: (input: { email: string; code: string; password: string }) =>
     postJson('/auth/reset', input).then((r) => json<{ user: User }>(r)).then((d) => d.user),
   changePassword: (password: string) => putJson('/auth/password', { password }).then((r) => json(r)),

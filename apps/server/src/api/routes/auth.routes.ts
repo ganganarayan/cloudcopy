@@ -112,7 +112,7 @@ export function registerAuth(app: FastifyInstance, ctx: AppContext): void {
     return { user };
   });
 
-  // There is no email to send a code with, so it goes to the server log, like the setup code.
+  // By email when Settings has an SMTP login, otherwise in the server log, like the setup code.
   app.post('/auth/forgot', open, async (req, reply) => {
     if (blocked(req.ip)) return tooMany(reply);
     const body = forgotBody.safeParse(req.body);
@@ -120,9 +120,24 @@ export function registerAuth(app: FastifyInstance, ctx: AppContext): void {
     countAttempt(req.ip);
     const code = await ctx.auth.requestReset(body.data.email);
     // Console only: the code must not land in the logs table.
-    if (code) console.log(`Forgot password: one-time code ${code} (works once, for ${RESET_MINUTES} minutes)`);
+    const toConsole = () => console.log(`Forgot password: one-time code ${code} (works once, for ${RESET_MINUTES} minutes)`);
+    const byEmail = await ctx.mail.configured();
+    if (code && !byEmail) toConsole();
+    if (code && byEmail) {
+      // Not waited for: a slower answer would tell a stranger that this email has an account.
+      void ctx.mail
+        .send({
+          to: body.data.email,
+          subject: 'Your Cloud Copy code',
+          text: `Your one-time code to choose a new Cloud Copy password:\n\n${code}\n\nIt works once, for ${RESET_MINUTES} minutes. If you did not ask for it, ignore this email.`,
+        })
+        .catch((err: Error) => {
+          ctx.log.warn('auth', 'the password reset email could not be sent, the code is in the server log', { err: err.message });
+          toConsole();
+        });
+    }
     ctx.log.info('auth', 'password reset requested', { ip: req.ip });
-    return { ok: true }; // the same answer for an unknown email
+    return byEmail ? { ok: true, byEmail } : { ok: true }; // the same answer for an unknown email
   });
 
   app.post('/auth/reset', open, async (req, reply) => {

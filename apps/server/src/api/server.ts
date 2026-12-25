@@ -10,6 +10,7 @@ import type { EventService } from '../services/event.service.js';
 import type { FlagsService } from '../services/flags.service.js';
 import type { ProviderAccountService } from '../services/provider-account.service.js';
 import type { SettingsService } from '../services/settings.service.js';
+import type { MailService } from '../services/mail.service.js';
 import type { Metrics } from '../observability/metrics.js';
 import type { TransferEngine } from '../engine/engine.js';
 import type { ProgressBus } from '../realtime/bus.js';
@@ -43,6 +44,7 @@ export interface AppContext {
   bus: ProgressBus;
   auth: AuthService;
   settings: SettingsService;
+  mail: MailService;
   index: FileIndex;
   files: FilesService;
   wake: ServerWake;

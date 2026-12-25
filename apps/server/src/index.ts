@@ -7,6 +7,7 @@ import { LogService } from './services/log.service.js';
 import { EventService } from './services/event.service.js';
 import { FlagsService } from './services/flags.service.js';
 import { ProviderAccountService } from './services/provider-account.service.js';
+import { MailService } from './services/mail.service.js';
 import { SettingsService } from './services/settings.service.js';
 import { AuthService } from './services/auth.service.js';
 import { createMetrics } from './observability/metrics.js';
@@ -159,7 +160,7 @@ async function runApp(): Promise<void> {
     void stop().catch(() => {});
   }, 60_000);
   idle.unref();
-  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, index, files, wake, cloudflare, billing, cloudflareRunner, onUse: listenNews });
+  const app = await buildServer({ config, db, log, events, flags, metrics, accounts, engine, bus, auth, settings, mail: new MailService(config, db), index, files, wake, cloudflare, billing, cloudflareRunner, onUse: listenNews });
   listenNews();
   const stopListening = async () => {
     clearInterval(idle);
