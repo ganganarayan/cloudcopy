@@ -14,7 +14,7 @@ import { ProviderRegistry, type AccountRow, type IProviderRegistry } from '../pr
 import type { ProgressBus } from '../realtime/bus.js';
 import type { Live, WorkSignal } from '../realtime/signals.js';
 import type { RunChoice, TransferServer } from '../services/transfer-servers.service.js';
-import { bandSql, nearSql, SPLIT } from './route-bands.js';
+import { bandSql, isSplitRoute, nearSql, SPLIT } from './route-bands.js';
 import { withRetry } from './retry.js';
 import { scanSelection, type ScannedFile, type SelectionEntry } from './scan.js';
 import { parseTransferOptions, type TransferOptions } from './options.js';
@@ -942,7 +942,7 @@ export class TransferEngine {
    */
   private async claimNextFiles(n: number, size: { atMost?: number; over?: number }): Promise<ClaimedFile[]> {
     const own = await this.claimQuery(n, size, false);
-    if (own.length > 0 || this.role.kind !== 'server' || size.atMost !== undefined || size.over !== undefined) return own;
+    if (own.length > 0 || this.role.kind !== 'server' || !isSplitRoute(this.role.name) || size.atMost !== undefined || size.over !== undefined) return own;
     return this.claimQuery(n, size, true);
   }
 
@@ -963,18 +963,20 @@ export class TransferEngine {
         ? sql``
         : route === 'cloudflare'
           ? sql`AND (j.server = 'cloudflare' OR (j.server = ${SPLIT} AND ${cf}))`
-          : sql`AND j.server IN (${route}, ${SPLIT})`;
+          : isSplitRoute(route)
+            ? sql`AND j.server IN (${route}, ${SPLIT})`
+            : sql`AND j.server = ${route}`;
     // The band is checked on the oldest job's files only after it is picked, from pick.split and pick.cf.
     // Files Cloudflare ran out of processor time on, handed to Oracle (handOffFromCloudflare).
     const cpuHit = (row: SQL) => sql`COALESCE(${row}.error LIKE ${CF_CPU_ERROR + '%'}, false)`;
     const bandOk = (col: SQL, sp: SQL, c: SQL, row: SQL) => {
       if (route === 'cloudflare') return sql`${near ? sql`` : bandSql(route, bands, col, sp, c)} AND NOT (${sp} AND ${cpuHit(row)})`;
-      if (route === null || near) return sql``;
+      if (!isSplitRoute(route) || near) return sql``;
       if (route === 'oracle') return sql`AND ((TRUE ${bandSql(route, bands, col, sp, c)}) OR (${sp} AND ${cpuHit(row)}))`;
       return bandSql(route, bands, col, sp, c);
     };
     const order =
-      near && route !== null
+      near && isSplitRoute(route)
         ? nearSql(route, bands, sql`jf.size_bytes`, sql`pick.cf`)
         : size.over !== undefined
           ? sql`jf.size_bytes DESC`
@@ -1115,7 +1117,7 @@ export class TransferEngine {
         const route = this.cloudflare;
         if (!route) throw new ProviderError('unknown', 'The Cloudflare route is not set up here');
         if (offset % 16 !== 0 || !source.rawDownload || !dest.rawUploadUrl || !dest.rawUploadResult) {
-          throw new ProviderError('unknown', 'Cloudflare carries only MEGA to Google Drive. Run this transfer on Google Cloud or Oracle Cloud.');
+          throw new ProviderError('unknown', 'Cloudflare carries only MEGA to Google Drive. Run this transfer on Hostinger, Google Cloud or Oracle Cloud.');
         }
         const src = await source.rawDownload(file.sourceNodeId);
         // On the free plan the Worker has processor time for the checksum of a small file only.

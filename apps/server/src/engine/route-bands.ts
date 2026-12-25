@@ -1,13 +1,15 @@
 import { sql, type SQL } from 'drizzle-orm';
 
 /**
- * "All three, by file size": one transfer carried by every route at once, each taking the
+ * "Google, Oracle and Cloudflare, by file size": one transfer carried by every route at once, each taking the
  * files of its own size band. Cloudflare takes part only in MEGA to Google Drive transfers;
- * for any other pair Google and Oracle split the files between them.
+ * for any other pair Google and Oracle split the files between them. Hostinger takes no part:
+ * it carries only the transfers that were given to it alone.
  */
 export const SPLIT = 'auto' as const;
 export const SPLIT_ROUTES = ['cloudflare', 'oracle', 'google'] as const;
 export type SplitRoute = (typeof SPLIT_ROUTES)[number];
+export const isSplitRoute = (route: string | null): route is SplitRoute => (SPLIT_ROUTES as readonly (string | null)[]).includes(route);
 
 const MB = 1024 * 1024;
 export interface RouteBands {

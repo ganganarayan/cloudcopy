@@ -189,7 +189,7 @@ export interface Settings {
   cloudflare: CloudflareSettings | null;
   /** Only for the super admin. Where each route's bill is read; keys and tokens never leave the server. */
   billing: BillingSettings | null;
-  /** Where "All three, by file size" divides a transfer. */
+  /** Where "Google, Oracle and Cloudflare, by file size" divides a transfer. */
   bands: SplitBands;
   /** Only for the super admin. The password itself never leaves the server. */
   mail: MailSettings | null;
@@ -281,10 +281,11 @@ export class ApiError extends Error {
 }
 
 export const SERVER_NAMES: Record<string, string> = {
+  hostinger: 'Hostinger',
   google: 'Google Cloud',
   oracle: 'Oracle Cloud',
   cloudflare: 'Cloudflare',
-  auto: 'All three, by file size',
+  auto: 'Google, Oracle and Cloudflare, by file size',
 };
 
 export interface ServerList {

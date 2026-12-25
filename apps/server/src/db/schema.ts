@@ -353,7 +353,7 @@ export const jobs = pgTable(
       .notNull()
       .references(() => providerAccounts.id),
     name: text('name').notNull(),
-    /** The route that carries it: 'google', 'oracle', 'cloudflare', or 'auto' (all three, by file size). */
+    /** The route that carries it: 'hostinger', 'google', 'oracle', 'cloudflare', or 'auto' (the last three, by file size). */
     server: text('server').notNull().default('google'),
     /** On an 'auto' transfer: the machine that lists its files and looks after it. NULL otherwise. */
     planner: text('planner'),
@@ -469,7 +469,7 @@ export const jobFiles = pgTable(
     attempt: integer('attempt').notNull().default(0),
     error: text('error'),
     claimedBy: text('claimed_by'),
-    /** The route that took the file last: 'google', 'oracle' or 'cloudflare'. Set when it is claimed. */
+    /** The route that took the file last: 'hostinger', 'google', 'oracle' or 'cloudflare'. Set when it is claimed. */
     carriedBy: text('carried_by'),
     claimHeartbeatAt: timestamp('claim_heartbeat_at', { withTimezone: true }),
     startedAt: timestamp('started_at', { withTimezone: true }),
@@ -635,7 +635,7 @@ export const settings = pgTable('settings', {
 
 /** Machines that carry transfers. Each one reports here every few seconds. */
 export const transferServers = pgTable('transfer_servers', {
-  kind: text('kind').primaryKey(), // 'google', 'oracle'
+  kind: text('kind').primaryKey(), // 'hostinger', 'google', 'oracle'
   commit: text('commit'),
   lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull(),
 });

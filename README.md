@@ -58,12 +58,13 @@ The full 17-table schema (inventories, execution plans, upload sessions, events,
 
 ### Transfer servers
 
-There is one app with one address, one sign-in and one database: the one on Railway. It never carries file data. The files go from cloud to cloud through a transfer server, a small machine at Google Cloud or Oracle Cloud, chosen under **Run transfers on** for each new transfer.
+There is one app with one address, one sign-in and one database: the one on Hostinger. It never carries file data. The files go from cloud to cloud through a transfer server, chosen under **Run transfers on** for each new transfer.
 
-- A transfer server is the same program with `TRANSFER_SERVER=google` or `oracle`. It has no web address: it connects to the app's database, takes the transfers marked for it and reports back. PostgreSQL LISTEN/NOTIFY makes that quick; a lost message only costs a few seconds.
-- Set up or update one with [deploy/transfer-server.sh](deploy/transfer-server.sh). `NAME` (staging, production) lets one machine serve both. Update the app first, then the transfer servers, because the app changes the database.
+- A transfer server is the same program with `TRANSFER_SERVER=hostinger`, `google` or `oracle`. It has no web address: it connects to the app's database, takes the transfers marked for it and reports back. PostgreSQL LISTEN/NOTIFY makes that quick; a lost message only costs a few seconds.
+- **Hostinger** is a second Coolify app on the same server as the live app, built from this repository and branch: `TRANSFER_SERVER=hostinger`, `DATABASE_URL` (the internal address) and `CREDENTIALS_KEY` of the app, no domain, no health check, one copy only, and limits of 1 processor and 1.5 GB so the live apps stay quick. It is what transfers run on until the user chooses another, once it has connected for the first time. It takes no part in the split by file size.
+- Set up or update a Google or Oracle machine with [deploy/transfer-server.sh](deploy/transfer-server.sh). `NAME` (staging, production) lets one machine serve both. Update the app first, then the transfer servers, because the app changes the database.
 - In development (`npm run dev`) the app carries the transfers itself.
-- **Cloudflare** is a third route, for MEGA to Google Drive only: a Cloudflare Worker ([deploy/cloudflare](deploy/cloudflare)) moves the bytes, one piece of at most 64 MiB per request, and the app plans the files, opens the Drive uploads and records progress in its own process while such a transfer is open. Its address and secret are set in Settings. Drive to MEGA stays on Google or Oracle.
+- **Cloudflare** is a third route, for MEGA to Google Drive only: a Cloudflare Worker ([deploy/cloudflare](deploy/cloudflare)) moves the bytes, one piece of at most 64 MiB per request, and the app plans the files, opens the Drive uploads and records progress in its own process while such a transfer is open. Its address and secret are set in Settings. Drive to MEGA stays on the machines.
 
 ## Monorepo
 

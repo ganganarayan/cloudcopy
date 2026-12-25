@@ -66,7 +66,7 @@ const STOP_SLACK_MS = 60_000;
 /** The last run still counts as running if a file finished this recently. */
 const LIVE_MS = 5 * 60_000;
 
-const ROUTE_ORDER = ['google', 'oracle', 'cloudflare'];
+const ROUTE_ORDER = ['hostinger', 'google', 'oracle', 'cloudflare'];
 
 export interface SegmentInput {
   buckets: MinuteBucket[];

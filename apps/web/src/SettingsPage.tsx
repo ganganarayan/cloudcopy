@@ -272,7 +272,7 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
   return (
     <Section
       title="Cloudflare route"
-      text="A Cloudflare Worker that carries MEGA to Google Drive transfers, with no machine of your own. Choose Cloudflare under Run transfers on. Drive to MEGA still runs on Google Cloud or Oracle Cloud."
+      text="A Cloudflare Worker that carries MEGA to Google Drive transfers, with no machine of your own. Choose Cloudflare under Run transfers on. Drive to MEGA still runs on Hostinger, Google Cloud or Oracle Cloud."
     >
       <form onSubmit={submit} className="space-y-4">
         <Labelled label="Worker address" hint="As Cloudflare shows it after deploying, for example https://cloudcopy-transfer.NAME.workers.dev">
@@ -548,7 +548,7 @@ function CloudflareBilling({ billing, onSaved, onToast }: BillingFormProps) {
   );
 }
 
-/** Where "All three, by file size" divides a transfer between the three routes. */
+/** Where "Google, Oracle and Cloudflare, by file size" divides a transfer between the three routes. */
 function BandsSection({ saved, onToast }: SectionProps & { saved: SplitBands }) {
   const [small, setSmall] = useState(String(saved.smallMb));
   const [big, setBig] = useState(String(saved.bigMb));
@@ -569,8 +569,8 @@ function BandsSection({ saved, onToast }: SectionProps & { saved: SplitBands }) 
   };
   return (
     <Section
-      title="All three, by file size"
-      text="With All three under Run transfers on, one transfer is carried by every route at once: small files through Cloudflare, medium ones on Oracle Cloud, big ones on Google Cloud. A route with nothing left in its own sizes takes the nearest sizes still waiting. Cloudflare only carries MEGA to Google Drive; for other pairs Google and Oracle share the files, split at the big-file limit."
+      title="Google, Oracle and Cloudflare, by file size"
+      text="With this choice under Run transfers on, one transfer is carried by these three at once: small files through Cloudflare, medium ones on Oracle Cloud, big ones on Google Cloud. A route with nothing left in its own sizes takes the nearest sizes still waiting. Cloudflare only carries MEGA to Google Drive; for other pairs Google and Oracle share the files, split at the big-file limit."
     >
       <form onSubmit={submit} className="space-y-4">
         <div className="grid gap-4 sm:grid-cols-2">

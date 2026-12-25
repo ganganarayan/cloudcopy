@@ -270,7 +270,7 @@ export const tools: Tool[] = [
         .enum(RUN_CHOICES)
         .optional()
         .describe(
-          'Route that carries the transfer: google, oracle, cloudflare (MEGA to Google Drive only), or auto: all three at once, small files on Cloudflare, ' +
+          'Route that carries the transfer: hostinger, google, oracle, cloudflare (MEGA to Google Drive only), or auto: the last three at once, small files on Cloudflare, ' +
             'medium on Oracle, big on Google (limits in Settings; for pairs other than MEGA to Google Drive, Google and Oracle split them). Left out: the one chosen in the app.',
         ),
     }),

@@ -26,7 +26,7 @@ export interface EngineLimits {
   maxFiles: number;
   dailyCapGb: number;
 }
-/** Where "All three, by file size" divides a transfer: up to smallMb Cloudflare, over bigMb Google, Oracle between. */
+/** Where "Google, Oracle and Cloudflare, by file size" divides a transfer: up to smallMb Cloudflare, over bigMb Google, Oracle between. */
 export interface SplitBands {
   smallMb: number;
   bigMb: number;

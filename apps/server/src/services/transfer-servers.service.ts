@@ -7,17 +7,25 @@ import type { CloudflareRoute } from './cloudflare.service.js';
 /**
  * Routes that can carry a transfer. The app itself never carries file data: it goes from
  * cloud to cloud through one of these. Cloudflare is a Worker, not a machine: the app
- * plans its transfers and the Worker moves the bytes (MEGA to Drive only).
+ * plans its transfers and the Worker moves the bytes (MEGA to Drive only). Hostinger is a
+ * container of its own next to the live app, on the same server.
  */
-export const TRANSFER_SERVERS = ['google', 'oracle', 'cloudflare'] as const;
+export const TRANSFER_SERVERS = ['hostinger', 'google', 'oracle', 'cloudflare'] as const;
 export type TransferServer = (typeof TRANSFER_SERVERS)[number];
-export const SERVER_LABELS: Record<TransferServer, string> = { google: 'Google Cloud', oracle: 'Oracle Cloud', cloudflare: 'Cloudflare' };
+export const SERVER_LABELS: Record<TransferServer, string> = {
+  hostinger: 'Hostinger',
+  google: 'Google Cloud',
+  oracle: 'Oracle Cloud',
+  cloudflare: 'Cloudflare',
+};
 /** The machines that run this program as a transfer server (TRANSFER_SERVER). */
-export const MACHINES = ['google', 'oracle'] as const;
-/** What "Run transfers on" can be set to: one route, or all three at once, by file size. */
+export const MACHINES = ['hostinger', 'google', 'oracle'] as const;
+/** The machines that share a transfer split by size, and can list its files. Hostinger takes no part in one. */
+const SPLIT_MACHINES = ['google', 'oracle'] as const;
+/** What "Run transfers on" can be set to: one route, or Google, Oracle and Cloudflare at once, by file size. */
 export const RUN_CHOICES = [...TRANSFER_SERVERS, 'auto'] as const;
 export type RunChoice = (typeof RUN_CHOICES)[number];
-export const CHOICE_LABELS: Record<RunChoice, string> = { ...SERVER_LABELS, auto: 'All three, by file size' };
+export const CHOICE_LABELS: Record<RunChoice, string> = { ...SERVER_LABELS, auto: 'Google, Oracle and Cloudflare, by file size' };
 
 /** Cloudflare carries only MEGA to Google Drive. Provider ids of the two accounts. */
 export const cloudflarePair = (pair: { from?: string; to?: string }) => pair.from === 'mega' && pair.to === 'gdrive';
@@ -66,10 +74,13 @@ export class TransferServers {
     });
   }
 
-  /** Where this user's transfers run, until they choose another. */
+  /** Where this user's transfers run. Until they choose: Hostinger, or Google where Hostinger was never set up. */
   async selected(userId: string): Promise<RunChoice> {
     const [row] = await this.db.select({ value: settings.value }).from(settings).where(eq(settings.key, choiceKey(userId)));
-    return RUN_CHOICES.find((s) => s === row?.value) ?? 'google';
+    const chosen = RUN_CHOICES.find((s) => s === row?.value);
+    if (chosen) return chosen;
+    const [hostinger] = await this.db.select({ kind: transferServers.kind }).from(transferServers).where(eq(transferServers.kind, 'hostinger'));
+    return hostinger ? 'hostinger' : 'google';
   }
 
   async select(userId: string, kind: RunChoice): Promise<void> {
@@ -88,16 +99,16 @@ export class TransferServers {
   async place(
     choice: RunChoice,
     pair: { from?: string; to?: string },
-  ): Promise<{ server: RunChoice; planner?: (typeof MACHINES)[number] } | { refused: string }> {
+  ): Promise<{ server: RunChoice; planner?: (typeof SPLIT_MACHINES)[number] } | { refused: string }> {
     if (choice === 'cloudflare' && !cloudflarePair(pair)) {
-      return { refused: 'Cloudflare carries only MEGA to Google Drive. Choose Google Cloud or Oracle Cloud under "Run transfers on" for this one.' };
+      return { refused: 'Cloudflare carries only MEGA to Google Drive. Choose Hostinger, Google Cloud or Oracle Cloud under "Run transfers on" for this one.' };
     }
     const list = await this.list();
     if (choice === 'auto') {
-      const machines = list.filter((s) => (MACHINES as readonly string[]).includes(s.kind));
+      const machines = list.filter((s) => (SPLIT_MACHINES as readonly string[]).includes(s.kind));
       const pick = machines.find((s) => s.online) ?? machines.find((s) => s.wakes);
       if (!pick) return { refused: 'Neither Google Cloud nor Oracle Cloud is connected right now. Try again in a minute.' };
-      return { server: 'auto', planner: pick.kind as (typeof MACHINES)[number] };
+      return { server: 'auto', planner: pick.kind as (typeof SPLIT_MACHINES)[number] };
     }
     // A sleeping server is turned on: the transfer waits in line until it is up.
     if (!list.some((s) => s.kind === choice && (s.online || s.wakes))) {

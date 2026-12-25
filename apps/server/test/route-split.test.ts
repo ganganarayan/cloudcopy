@@ -12,6 +12,7 @@ import { seedProviders } from '../src/db/seed.js';
 import { jobFiles, jobs, providerAccounts, users } from '../src/db/schema.js';
 import { TransferEngine } from '../src/engine/engine.js';
 import { bandOf, inBand, nearness, type RouteBands, type SplitRoute } from '../src/engine/route-bands.js';
+import type { TransferServer } from '../src/services/transfer-servers.service.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
 import { cfChecksum, CF_CPU_ERROR, CF_FREE_MD5_MAX } from '../src/services/cloudflare.service.js';
@@ -129,7 +130,7 @@ beforeEach(async () => {
   await handle.db.delete(jobs);
 });
 
-const engineFor = (name: SplitRoute) =>
+const engineFor = (name: TransferServer) =>
   new TransferEngine(load(), handle.db, new LogService(handle.db, { level: 'silent' }), new EventService(handle.db), new ProgressBus(), createMetrics(), new FakeRegistry(new Map()), {
     kind: 'server',
     name,
@@ -146,7 +147,7 @@ async function split(sizes: number[], from = mega, to = drive, server = 'auto'):
 }
 
 type Claimer = { claimNextFiles(n: number, size: { atMost?: number; over?: number }): Promise<{ id: string; sizeBytes: number }[]> };
-const claim = (route: SplitRoute, n = 10, size: { atMost?: number; over?: number } = {}) =>
+const claim = (route: TransferServer, n = 10, size: { atMost?: number; over?: number } = {}) =>
   (engineFor(route) as unknown as Claimer).claimNextFiles(n, size).then((files) => files.map((f) => f.sizeBytes).sort((a, b) => a - b));
 
 describe('claiming a transfer split by size', () => {
@@ -174,6 +175,16 @@ describe('claiming a transfer split by size', () => {
     expect(await claim('google', 1)).toEqual([900]); // largest first
     expect(await claim('cloudflare', 10)).toEqual([10, 60]);
     expect(await claim('cloudflare', 1)).toEqual([300]); // then the smallest left
+  });
+
+  it('keeps Hostinger to the transfers given to it alone, whatever the size', async () => {
+    await split([10, 300, 5000]);
+    expect(await claim('hostinger')).toEqual([]);
+    await handle.db.delete(jobs);
+    await split([10, 300, 5000], mega, drive, 'hostinger');
+    expect(await claim('google')).toEqual([]);
+    expect(await claim('cloudflare')).toEqual([]);
+    expect(await claim('hostinger')).toEqual([10, 300, 5000]);
   });
 
   it('lets Oracle take what is nearest its band', async () => {

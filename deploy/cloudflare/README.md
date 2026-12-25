@@ -12,7 +12,7 @@ Web Crypto, hashes it and uploads it to Drive. File data never reaches Railway.
 - Works on the free plan (10 ms of CPU a request): pieces of 4 MiB, and an MD5 only for files
   up to 1 MiB; larger files are checked by size, and a move keeps their original. Workers Paid
   (chosen in Settings) uses 64 MiB pieces with every file's MD5 checked.
-- "All three, by file size" under Run transfers on sends the small files of a MEGA to Drive
+- "Google, Oracle and Cloudflare, by file size" under Run transfers on sends the small files of a MEGA to Drive
   transfer here, the medium ones to Oracle and the big ones to Google (limits in Settings).
 
 Deploy from this folder, then enter the Worker's address and the secret in the app under

@@ -11,7 +11,7 @@ export function registerServerRoutes(app: FastifyInstance, ctx: AppContext): voi
   const list = async (userId: string) => ({
     selected: await servers.selected(userId),
     servers: await servers.list(),
-    /** Where "All three, by file size" divides a transfer. */
+    /** Where "Google, Oracle and Cloudflare, by file size" divides a transfer. */
     bands: ctx.settings.bands(),
   });
 

@@ -341,6 +341,10 @@ describe('super admin and logins', () => {
   it('remembers the chosen transfer server and tells which ones are connected', async () => {
     const put = (kind: string) => app.inject({ method: 'PUT', url: '/api/v1/servers/selected', headers: { cookie }, payload: { kind } });
     expect((await get('/servers', cookie)).json().selected).toBe('google');
+    // Hostinger is the default from the moment it first connects.
+    await new TransferServers(handle.db).report('hostinger', 'abc');
+    expect((await get('/servers', cookie)).json().selected).toBe('hostinger');
+    await handle.db.execute(sql`DELETE FROM transfer_servers`);
     expect((await put('azure')).statusCode).toBe(400);
     expect((await put('oracle')).json().selected).toBe('oracle');
     expect((await get('/servers', cookie)).json().selected).toBe('oracle');

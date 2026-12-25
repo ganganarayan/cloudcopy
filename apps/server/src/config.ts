@@ -66,7 +66,7 @@ export interface AppConfig extends z.infer<typeof envSchema> {
     clamped: boolean;
     /** Per-destination-account daily upload cap in bytes. */
     destDailyCapBytes: number;
-    /** Where a transfer split by size ("All three") divides its files between the routes. Settings can change it. */
+    /** Where a transfer split by size divides its files between the routes. Settings can change it. */
     bands: RouteBands;
   };
 }
