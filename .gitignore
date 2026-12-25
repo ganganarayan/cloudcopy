@@ -34,3 +34,8 @@ gcp-wake-key.json
 
 # Wrangler state of the Cloudflare Worker
 .wrangler/
+
+# Google Cloud key files kept beside the code must never be committed
+/project-*
+/wake-key-*
+*.pem
