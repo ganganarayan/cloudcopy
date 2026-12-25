@@ -16,7 +16,7 @@ const LIVE_EVERY = 2;
 const REPORT_EVERY = 5;
 /** Saved settings are read again this often, in case the message about a change got lost. */
 const SETTINGS_EVERY = 60;
-/** Hostinger only: its monthly traffic is counted, and checked against the limit, this often. */
+/** Hostinger's monthly traffic and Cloudflare's daily limits are checked this often. */
 const TRAFFIC_EVERY = 15;
 
 interface Parts {
@@ -61,6 +61,7 @@ export async function startWorker(server: TransferServer, p: Parts): Promise<() 
   const traffic = server === 'hostinger' ? new TrafficGuard(p.db) : null;
   /** At the monthly limit: take nothing new, and give what is open to Google. */
   const guard = async () => {
+    if (server === 'cloudflare') return cloudflareGuard();
     if (!traffic) return;
     await traffic.measure();
     const t = await traffic.view();
@@ -71,6 +72,18 @@ export async function startWorker(server: TransferServer, p: Parts): Promise<() 
     if (!t.reached) return;
     const moved = await p.engine.handOver('google');
     if (moved > 0) p.log.warn('system', 'transfers handed to Google Cloud', { count: moved });
+  };
+  /** Stopped at a limit of Cloudflare's: the same, until its next day starts. */
+  const cloudflareGuard = async () => {
+    const stop = (await p.engine.cloudflare?.stopped()) ?? null;
+    if ((stop !== null) !== p.engine.draining) {
+      p.engine.draining = stop !== null;
+      p.log.warn('system', stop ? 'Cloudflare route is stopped for today' : 'Cloudflare route goes on again', { ...stop });
+    }
+    if (!stop) return;
+    const to = await servers.standIn();
+    const moved = await p.engine.handOver(to);
+    if (moved > 0) p.log.warn('system', 'transfers of the Cloudflare route handed over', { to, count: moved });
   };
   // Before the engine takes any work: a restart must not start files past the limit.
   await guard();

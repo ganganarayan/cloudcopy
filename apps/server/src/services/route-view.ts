@@ -12,7 +12,7 @@ export interface RouteCount {
   transferredBytes: number;
 }
 
-export type RouteState = 'Running' | 'Daily limit' | 'Paused' | 'Waiting' | 'Done' | 'Listing files';
+export type RouteState = 'Running' | 'Daily limit' | 'Stopped today' | 'Paused' | 'Waiting' | 'Done' | 'Listing files';
 
 /** One card under a transfer split by size: what one route carries of it. */
 export interface RouteCard {
@@ -27,6 +27,8 @@ export interface RouteCard {
   completedFiles: number;
   failedFiles: number;
   transferredBytes: number;
+  /** Cloudflare only: at its own limit, when it goes on again (ISO). */
+  stoppedUntil: string | null;
   /** This month's bill from the route's provider. Only for the super admin; null for others. */
   billing: RouteBill | null;
 }
@@ -45,6 +47,8 @@ export function routeCards(input: {
   counts: RouteCount[];
   live: Partial<Record<string, { speedBps: number; activeFiles: number; downloadBps?: number | null; uploadBps?: number | null }>>;
   limitUntil: string | null;
+  /** Cloudflare refused at its own limit: when it goes on again. */
+  cloudflareStoppedUntil?: string | null;
   billing?: Partial<Record<SplitRoute, RouteBill>>;
 }): RouteCard[] {
   const routes = SPLIT_ROUTES.filter((r) => r !== 'cloudflare' || input.cloudflareTakesPart);
@@ -53,12 +57,14 @@ export function routeCards(input: {
     const c = input.counts.find((x) => x.route === route);
     const live = input.live[route];
     const activeFiles = Math.max(live?.activeFiles ?? 0, 0);
+    const stoppedUntil = route === 'cloudflare' ? (input.cloudflareStoppedUntil ?? null) : null;
     let state: RouteState;
     if (ENDED.has(input.jobState)) state = 'Done';
     else if (input.jobState === 'paused') state = 'Paused';
     else if (UNPLANNED.has(input.jobState)) state = 'Listing files';
     else if (activeFiles > 0) state = 'Running';
     else if (input.limitUntil) state = 'Daily limit';
+    else if (stoppedUntil) state = 'Stopped today';
     else state = 'Waiting';
     return {
       route,
@@ -71,6 +77,7 @@ export function routeCards(input: {
       completedFiles: c?.completedFiles ?? 0,
       failedFiles: c?.failedFiles ?? 0,
       transferredBytes: c?.transferredBytes ?? 0,
+      stoppedUntil: state === 'Stopped today' ? stoppedUntil : null,
       billing: input.billing?.[route] ?? null,
     };
   });

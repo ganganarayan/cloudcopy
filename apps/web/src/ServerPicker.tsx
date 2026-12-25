@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type ServerList } from './api.js';
+import { api, formatIST, type ServerList } from './api.js';
 
 const REFRESH_MS = 15_000;
 
@@ -80,6 +80,8 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
       <p className="text-xs text-slate-400">
         {auto
           ? `For new transfers: these three at once. Files up to ${list.bands.smallMb} MB go through Cloudflare, up to ${list.bands.bigMb} MB on Oracle Cloud, bigger ones on Google Cloud; a route with nothing left in its sizes takes the nearest ones. Cloudflare only carries MEGA to Google Drive: for other pairs Google and Oracle split the files at ${list.bands.bigMb} MB.`
+          : list.selected === 'cloudflare' && list.cloudflareStoppedUntil
+          ? `Cloudflare's limit for today is reached, so new transfers go through another server until ${formatIST(list.cloudflareStoppedUntil)}.`
           : list.selected === 'cloudflare'
           ? 'For new transfers from MEGA to Google Drive. The files go through a Cloudflare Worker, straight from cloud to cloud.'
           : list.selected === 'hostinger' && list.trafficReached

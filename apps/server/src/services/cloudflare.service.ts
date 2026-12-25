@@ -7,6 +7,7 @@ import { openSecret, sealSecret } from '../security/crypto.js';
 import { maskSecret } from './settings.service.js';
 
 const KEY = 'transfer.cloudflare';
+const DAY = 'transfer.cloudflare.day';
 /** A health answer is trusted this long; asked at most this often. */
 const HEALTH_MS = 30_000;
 const HEALTH_TIMEOUT_MS = 10_000;
@@ -20,6 +21,43 @@ const CHUNK_TIMEOUT_MS = 10 * 60_000;
  */
 /** How a file Cloudflare ran out of processor time on is marked: the engine hands it to Oracle. */
 export const CF_CPU_ERROR = 'Cloudflare stopped the Worker: it used more processor time than the plan allows';
+
+/**
+ * Cloudflare refuses a piece that needs more processor time than the plan allows, and refuses
+ * it again when it is sent again. After this many refusals in a day the route stops until the
+ * next day (00:00 UTC, when Cloudflare starts counting again) and the other routes go on.
+ */
+export const CF_REFUSALS_A_DAY = 5;
+/**
+ * The free plan answers 100,000 requests a day for ALL Workers of the account together, the
+ * owner's websites included: past it those show an error page. The route takes half at most.
+ */
+export const CF_FREE_REQUESTS_A_DAY = 50_000;
+/** The count of requests is saved this often, so a restart forgets few of them. */
+const SAVE_EVERY = 500;
+
+/** Cloudflare's own limit was reached: sending the piece again would only be refused again. */
+export class CloudflareLimitError extends ProviderError {
+  constructor(message: string) {
+    super('unknown', message); // not a code that is retried
+    this.name = 'CloudflareLimitError';
+  }
+}
+
+/** What the route did on one UTC day. */
+interface Day {
+  day: string;
+  requests: number;
+  refusals: number;
+  /** Set once the route stopped for the rest of that day. */
+  stopped?: string;
+}
+
+export interface CloudflareStop {
+  /** When the route goes on again, ISO. */
+  until: string;
+  reason: string;
+}
 
 export type CloudflarePlan = 'free' | 'paid';
 export const CF_PIECE_FOR: Record<CloudflarePlan, number> = { free: 4 * 1024 * 1024, paid: 64 * 1024 * 1024 };
@@ -96,11 +134,13 @@ export class CloudflareRoute {
   private readonly secretKey: Buffer;
   private cached: { at: number; value: CloudflareConfig | null } | null = null;
   private health: { at: number; ok: boolean; message: string; pending?: Promise<void> } = { at: 0, ok: false, message: '' };
+  private day: Day | null = null;
 
   constructor(
     config: AppConfig,
     private readonly db: Db,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly now: () => Date = () => new Date(),
   ) {
     this.secretKey = Buffer.from(config.CREDENTIALS_KEY, 'base64');
   }
@@ -148,8 +188,42 @@ export class CloudflareRoute {
     const changed = { value, updatedAt: new Date(), updatedBy: by };
     await this.db.insert(settings).values({ key: KEY, ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
     this.cached = null;
+    if (before && (before.plan ?? 'free') !== input.plan) {
+      // Another plan has other limits: what was refused before says nothing now.
+      this.day = { ...(await this.today()), refusals: 0, stopped: undefined };
+      await this.saveDay(this.day);
+    }
     this.health = { at: Date.now(), ok: true, message: check.message };
     return { view: (await this.view())!, message: check.message };
+  }
+
+  /** Today's counts, read from the database once and then kept here: only the app uses the Worker. */
+  private async today(): Promise<Day> {
+    const day = this.now().toISOString().slice(0, 10);
+    if (!this.day) {
+      const [row] = await this.db.select({ value: settings.value }).from(settings).where(eq(settings.key, DAY));
+      this.day ??= (row?.value as Day | undefined) ?? { day, requests: 0, refusals: 0 };
+    }
+    if (this.day.day !== day) this.day = { day, requests: 0, refusals: 0 };
+    return this.day;
+  }
+
+  private async saveDay(d: Day): Promise<void> {
+    const changed = { value: { ...d }, updatedAt: new Date() };
+    await this.db.insert(settings).values({ key: DAY, ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
+  }
+
+  /** Until when the route is stopped because a limit of Cloudflare's was reached, or null. */
+  async stopped(): Promise<CloudflareStop | null> {
+    const d = await this.today();
+    if (!d.stopped) return null;
+    return { until: new Date(Date.parse(`${d.day}T00:00:00Z`) + 24 * 3600_000).toISOString(), reason: d.stopped };
+  }
+
+  private async stop(d: Day, reason: string): Promise<void> {
+    if (d.stopped) return;
+    d.stopped = reason;
+    await this.saveDay(d);
   }
 
   async check(cfg: { url: string; secret: string }): Promise<{ ok: boolean; message: string }> {
@@ -185,6 +259,12 @@ export class CloudflareRoute {
   async chunk(job: ChunkJob, signal?: AbortSignal): Promise<ChunkReply> {
     const cfg = await this.config();
     if (!cfg) throw new ProviderError('unknown', 'The Cloudflare route is not set up: enter the Worker address and secret in Settings');
+    const day = await this.today();
+    if (!day.stopped && cfg.plan === 'free' && day.requests >= CF_FREE_REQUESTS_A_DAY) {
+      await this.stop(day, `The route used its ${CF_FREE_REQUESTS_A_DAY.toLocaleString('en-IN')} requests for today`);
+    }
+    if (day.stopped) throw new CloudflareLimitError(`Cloudflare route stopped for today: ${day.stopped}`);
+    if (++day.requests % SAVE_EVERY === 0) await this.saveDay(day);
     const timeout = AbortSignal.timeout(CHUNK_TIMEOUT_MS);
     let res: Response;
     try {
@@ -202,7 +282,15 @@ export class CloudflareRoute {
       const text = await res.text().catch(() => '');
       // Cloudflare's own page when the Worker ran out of processor time (error 1102).
       if (/1102|exceeded (its )?(resource|cpu)/i.test(text)) {
-        throw new ProviderError('server', CF_CPU_ERROR);
+        day.refusals++;
+        if (day.refusals >= CF_REFUSALS_A_DAY) await this.stop(day, 'Cloudflare refused files for using more processor time than the plan allows');
+        else await this.saveDay(day);
+        throw new CloudflareLimitError(CF_CPU_ERROR);
+      }
+      // The account's requests for the day are used up: every Worker of it is refused.
+      if (/\b1027\b/.test(text)) {
+        await this.stop(day, 'The Cloudflare account used all its requests for today');
+        throw new CloudflareLimitError(`Cloudflare route stopped for today: ${day.stopped}`);
       }
       throw new ProviderError(res.status >= 500 ? 'server' : 'network', `The Cloudflare Worker answered ${res.status}`);
     }

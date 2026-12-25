@@ -12,6 +12,10 @@ Web Crypto, hashes it and uploads it to Drive. File data never reaches Railway.
 - Works on the free plan (10 ms of CPU a request): pieces of 4 MiB, and an MD5 only for files
   up to 1 MiB; larger files are checked by size, and a move keeps their original. Workers Paid
   (chosen in Settings) uses 64 MiB pieces with every file's MD5 checked.
+- A piece Cloudflare refuses for processor time is not sent again. After 5 such refusals in a
+  day, or 50,000 requests on the free plan, the route stops until 00:00 UTC (05:30 IST) and the
+  other routes go on. The free plan's 100,000 requests a day are shared by every Worker of the
+  account, websites included: past them those show error 1027.
 - "Google, Oracle and Cloudflare, by file size" under Run transfers on sends the small files of a MEGA to Drive
   transfer here, the medium ones to Oracle and the big ones to Google (limits in Settings).
 

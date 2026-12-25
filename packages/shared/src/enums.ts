@@ -66,6 +66,7 @@ export const EVENT_TYPES = [
   'ChunkCompleted',
   'RetryScheduled',
   'ProviderQuotaHit',
+  'CloudflareLimitReached',
   'AccountAuthError',
   'WorkerStarted',
   'WorkerStopped',
@@ -80,6 +81,7 @@ export const NOTIFICATION_EVENT_TYPES: readonly EventType[] = [
   'JobFailed',
   'AccountAuthError',
   'ProviderQuotaHit',
+  'CloudflareLimitReached',
   'DailySummary',
 ] as const;
 

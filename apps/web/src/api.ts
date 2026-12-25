@@ -64,7 +64,7 @@ export interface Job {
 export interface RouteCard {
   route: 'google' | 'oracle' | 'cloudflare';
   label: string;
-  state: 'Running' | 'Daily limit' | 'Paused' | 'Waiting' | 'Done' | 'Listing files';
+  state: 'Running' | 'Daily limit' | 'Stopped today' | 'Paused' | 'Waiting' | 'Done' | 'Listing files';
   speedBps: number;
   downloadBps: number | null;
   uploadBps: number | null;
@@ -72,6 +72,8 @@ export interface RouteCard {
   completedFiles: number;
   failedFiles: number;
   transferredBytes: number;
+  /** Cloudflare only: at its own limit, when it goes on again (ISO). */
+  stoppedUntil: string | null;
   /** This month's bill from the route's provider; only for the super admin. */
   billing: RouteBill | null;
 }
@@ -313,6 +315,8 @@ export interface ServerList {
   servers: { kind: string; label: string; online: boolean; wakes: boolean; lastSeenAt: string | null; commit: string | null }[];
   bands: SplitBands;
   trafficReached: boolean;
+  /** Cloudflare is at its own limit for today: when it goes on again (ISO), else null. */
+  cloudflareStoppedUntil: string | null;
 }
 
 /** Fired when the server no longer recognises this browser's session. */

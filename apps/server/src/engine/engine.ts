@@ -24,7 +24,7 @@ import { DestFolders } from './folders.js';
 import { LegClock, readAhead, timed } from './pace.js';
 import { PipeClient, pipeAvailable } from './pipe.js';
 import { CloudflarePipe } from './cloudflare-pipe.js';
-import { CF_CPU_ERROR, CF_PIECE_FOR, cfChecksum, type CloudflareRoute } from '../services/cloudflare.service.js';
+import { CF_CPU_ERROR, CF_PIECE_FOR, cfChecksum, CloudflareLimitError, type CloudflareRoute } from '../services/cloudflare.service.js';
 import { QUICK, fetchWhole } from './quick.js';
 
 /** One chunk on its way: where it goes in the file, and how to send it from `skip` bytes in. */
@@ -1281,7 +1281,7 @@ export class TransferEngine {
         return;
       }
       if (await this.hitUploadLimit(file, job, err)) return;
-      if (await this.handOffFromCloudflare(file, err)) return;
+      if (await this.handOffFromCloudflare(file, job.userId, err)) return;
       await this.handleFileError(file, job.userId, err, progressed);
     } finally {
       stream?.destroy(); // also ends a chunk that was being read ahead
@@ -1533,22 +1533,28 @@ export class TransferEngine {
   }
 
   /**
-   * Cloudflare's free plan stopped the Worker for processor time. Trying the same file there
-   * again mostly fails the same way, so in a transfer split between the routes it goes back in
-   * line for Oracle (see cpuHit in the claim), without using up an attempt.
+   * A limit of Cloudflare's was reached. Trying the same file there again mostly fails the same
+   * way, so it goes back in line without using up an attempt: in a transfer split between the
+   * routes Oracle takes it (see cpuHit in the claim). Once the route has stopped for the day
+   * nothing new is taken here, and a transfer of Cloudflare's own goes to another server (worker.ts).
    */
-  private async handOffFromCloudflare(file: ClaimedFile, err: unknown): Promise<boolean> {
+  private async handOffFromCloudflare(file: ClaimedFile, userId: string, err: unknown): Promise<boolean> {
     if (this.role.kind !== 'server' || this.role.name !== 'cloudflare') return false;
-    const message = (err as Error)?.message ?? '';
-    if (!message.startsWith(CF_CPU_ERROR)) return false;
+    if (!(err instanceof CloudflareLimitError)) return false;
+    const stop = await this.cloudflare?.stopped();
+    if (stop && !this.draining) {
+      this.draining = true;
+      this.log.warn('engine', 'Cloudflare route stopped for today, the other routes go on', { ...stop }, { jobId: file.jobId });
+      await this.events.append('CloudflareLimitReached', { jobId: file.jobId, ...stop }, userId); // one notice, in the bell
+    }
     const res = await this.db.execute(sql`
-      UPDATE job_files SET state = 'pending', claimed_by = NULL, error = ${message},
+      UPDATE job_files SET state = 'pending', claimed_by = NULL, error = ${err.message},
         attempt = GREATEST(0, attempt - 1), updated_at = now()
-      WHERE id = ${file.id} AND job_id IN (SELECT id FROM jobs WHERE server = ${SPLIT})
+      WHERE id = ${file.id} AND job_id IN (SELECT id FROM jobs WHERE server IN (${SPLIT}, 'cloudflare'))
       RETURNING id
     `);
     if (res.rows.length === 0) return false;
-    this.log.info('engine', 'Cloudflare ran out of processor time on a file: Oracle takes it', { file: file.sourcePath }, { jobId: file.jobId });
+    this.log.info('engine', 'Cloudflare refused a file at its limit: it goes back in line', { file: file.sourcePath, err: err.message }, { jobId: file.jobId });
     return true;
   }
 

@@ -79,7 +79,11 @@ export class TransferServers {
   async selected(userId: string): Promise<RunChoice> {
     const [row] = await this.db.select({ value: settings.value }).from(settings).where(eq(settings.key, choiceKey(userId)));
     const chosen = RUN_CHOICES.find((s) => s === row?.value);
-    if (chosen) return chosen;
+    return chosen ?? this.standIn();
+  }
+
+  /** What carries transfers when no route was chosen, or the chosen one is at its limit. */
+  async standIn(): Promise<'hostinger' | 'google'> {
     const [hostinger] = await this.db.select({ kind: transferServers.kind }).from(transferServers).where(eq(transferServers.kind, 'hostinger'));
     return hostinger ? 'hostinger' : 'google';
   }
@@ -105,6 +109,8 @@ export class TransferServers {
       return { refused: 'Cloudflare carries only MEGA to Google Drive. Choose Hostinger, Google Cloud or Oracle Cloud under "Run transfers on" for this one.' };
     }
     const list = await this.list();
+    // At its limit for today, Cloudflare's transfers go to another server until tomorrow.
+    if (choice === 'cloudflare' && (await this.cloudflare?.stopped())) choice = await this.standIn();
     // Over its monthly traffic, Hostinger's transfers go to Google Cloud until the next month.
     if (choice === 'hostinger' && (await new TrafficGuard(this.db).view()).reached) choice = 'google';
     if (choice === 'auto') {

@@ -119,6 +119,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
     if (split.length === 0) return out;
     // What each provider bills this month: the owner's cost, so only the super admin sees it.
     const billing = admin ? ctx.billing.peek(SPLIT_ROUTES) : undefined;
+    const cloudflareStoppedUntil = (await ctx.cloudflare.stopped())?.until ?? null;
     const ids = split.map((j) => j.id);
     const counts = await ctx.db
       .select({
@@ -148,6 +149,7 @@ export function registerJobRoutes(app: FastifyInstance, ctx: AppContext): void {
           counts: counts.filter((c) => c.jobId === j.id).map((c) => ({ ...c, route: c.route ?? '' })),
           live: ctx.engine.liveByRoute(j.id),
           limitUntil: limits.get(j.destAccountId) ?? null,
+          cloudflareStoppedUntil,
           billing,
         }),
       });

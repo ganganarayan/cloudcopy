@@ -281,6 +281,7 @@ function CurrentJob({ job: j, someoneRuns, ...shared }: Shared & { job: Job; som
 const ROUTE_COLOR: Record<RouteCard['state'], string> = {
   Running: 'bg-sky-900 text-sky-200',
   'Daily limit': 'bg-amber-900 text-amber-200',
+  'Stopped today': 'bg-amber-900 text-amber-200',
   Paused: 'bg-amber-900 text-amber-200',
   Waiting: 'bg-slate-700 text-slate-200',
   Done: 'bg-emerald-900 text-emerald-200',
@@ -315,6 +316,11 @@ function RouteCards({ routes }: { routes: RouteCard[] }) {
             <dd title={allUnits(r.transferredBytes)}>{formatBytes(r.transferredBytes)}</dd>
             {r.billing && <BillRow bill={r.billing} />}
           </dl>
+          {r.stoppedUntil && (
+            <p className="mt-2 text-xs text-amber-200">
+              Cloudflare's limit for today is reached. The other routes take its files; it goes on at {formatIST(r.stoppedUntil)}.
+            </p>
+          )}
         </li>
       ))}
     </ul>

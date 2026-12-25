@@ -14,6 +14,8 @@ export function registerServerRoutes(app: FastifyInstance, ctx: AppContext): voi
     servers: await servers.list(),
     /** Where "Google, Oracle and Cloudflare, by file size" divides a transfer. */
     bands: ctx.settings.bands(),
+    /** Cloudflare refused at its own limit: the route goes on at this time, null when it is not stopped. */
+    cloudflareStoppedUntil: (await ctx.cloudflare.stopped())?.until ?? null,
     /** Hostinger used its traffic of this month: its transfers go to Google Cloud. */
     trafficReached: (await new TrafficGuard(ctx.db).view()).reached,
   });
