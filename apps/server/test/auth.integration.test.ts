@@ -227,6 +227,14 @@ describe('super admin and logins', () => {
       expect((await put({ ...details, port: 587 })).statusCode).toBe(200); // keeps the saved password
       expect(sent[1]!.pass).toBe('a-long-secret-token');
 
+      const key = (step: string) => app.inject({ method: 'POST', url: `/api/v1/settings/keys/mail/${step}`, headers: { cookie } });
+      await key('disable');
+      expect(await mail.configured()).toBe(false);
+      await expect(mail.send({ to: 'x@example.com', subject: 's', text: 't' })).rejects.toThrow('disabled');
+      expect((await key('reveal')).json()).toEqual({ value: 'a-long-secret-token' });
+      await key('enable');
+      expect(await mail.configured()).toBe(true);
+
       expect((await post('/auth/forgot', { email: 'nobody@example.com' }, at)).json()).toEqual({ ok: true, byEmail: true });
       expect((await post('/auth/forgot', { email: admin.email }, at)).json()).toEqual({ ok: true, byEmail: true });
       await vi.waitFor(() => expect(sent).toHaveLength(3));
@@ -294,6 +302,8 @@ describe('super admin and logins', () => {
     expect((await get('/accounts', theirs)).json()).toEqual({ accounts: [] });
     expect((await get('/users/pending', theirs)).statusCode).toBe(403);
     expect((await get('/settings', theirs)).json()).toMatchObject({ google: null, limits: null });
+    expect((await get('/settings', theirs)).json().keys).toEqual([]);
+    expect((await app.inject({ method: 'POST', url: '/api/v1/settings/keys/mail/reveal', headers: { cookie: theirs } })).statusCode).toBe(403);
     for (const url of ['/settings/google', '/settings/limits']) {
       expect((await app.inject({ method: 'PUT', url: `/api/v1${url}`, headers: { cookie: theirs }, payload: {} })).statusCode, url).toBe(403);
     }
@@ -320,6 +330,26 @@ describe('super admin and logins', () => {
 
       expect((await put('/settings/google', { clientId })).statusCode).toBe(200); // secret kept
       expect((await put('/settings/google', { clientId: `9${clientId}` })).statusCode).toBe(400); // another client needs its own
+
+      // The four buttons: view and copy (reveal), disable or enable, delete.
+      const key = (step: string, c = cookie) => app.inject({ method: 'POST', url: `/api/v1/settings/keys/google/${step}`, headers: { cookie: c } });
+      const listed = async () => (await get('/settings', cookie)).json().keys;
+      expect((await key('reveal', '')).statusCode).toBe(401);
+      expect((await key('reveal')).json()).toEqual({ value: secret });
+      expect((await key('print')).statusCode).toBe(404);
+      expect((await key('disable')).statusCode).toBe(200);
+      expect(await listed()).toMatchObject([{ id: 'google', off: true, mask: expect.stringMatching(/^GOCS.*WXYZ$/) }]);
+      expect((await get('/accounts/gdrive/connect', cookie)).json().message).toContain('Settings'); // as if it were not set
+      expect((await key('reveal')).json()).toEqual({ value: secret }); // still there
+      expect((await key('enable')).statusCode).toBe(200);
+      expect((await get('/accounts/gdrive/connect', cookie)).json().url).toContain(clientId);
+      expect((await key('delete')).statusCode).toBe(200);
+      expect(await listed()).toEqual([]);
+      expect((await key('reveal')).statusCode).toBe(400);
+      const inEnv = loadConfig({ DATABASE_URL: config.DATABASE_URL, CREDENTIALS_KEY: config.CREDENTIALS_KEY, GOOGLE_CLIENT_ID: clientId, GOOGLE_CLIENT_SECRET: 'from-env' } as NodeJS.ProcessEnv);
+      await new SettingsService(inEnv, handle.db).load();
+      expect(inEnv.GOOGLE_CLIENT_SECRET).toBeUndefined(); // deleted is deleted
+      expect((await put('/settings/google', { clientId, clientSecret: secret })).statusCode).toBe(200);
     } finally {
       google.mockRestore();
     }

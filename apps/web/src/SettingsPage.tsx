@@ -1,8 +1,9 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { api, formatIST, formatMoney, type BillingSettings, type RouteBill, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands,
   type MailSettings,
   type Traffic,
 } from './api.js';
+import { KeyRow, SavedKeysContext } from './KeyRow.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -16,10 +17,19 @@ interface SectionProps {
 export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { email: string; onDefaults: (o: TransferOptions) => void }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Counts key changes: the forms start again from what is saved now. */
+  const [round, setRound] = useState(0);
 
   useEffect(() => {
     api.settings().then(setSettings, (e: Error) => setError(e.message));
   }, []);
+  const onChanged = useCallback(async () => {
+    setSettings(await api.settings());
+    setRound((n) => n + 1);
+  }, []);
+  const refresh = useCallback(() => void api.settings().then((now) => setSettings((s) => s && { ...s, keys: now.keys }), () => {}), []);
+  const keys = settings?.keys;
+  const savedKeys = useMemo(() => ({ keys: keys ?? [], onChanged, refresh, onToast }), [keys, onChanged, refresh, onToast]);
 
   if (error) {
     return (
@@ -30,20 +40,22 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
   }
   if (!settings) return <p className="text-slate-400">Loading settings…</p>;
   return (
-    <div className="max-w-3xl space-y-8">
-      <h2 className="text-xl font-semibold">Settings</h2>
-      {settings.google && <GoogleSection saved={settings.google} onToast={onToast} />}
-      <DefaultsSection saved={settings.transferDefaults} onToast={onToast} onDefaults={onDefaults} />
-      <McpSection onToast={onToast} />
-      <PasswordSection email={email} onToast={onToast} />
-      {settings.canSetMail && <MailSection saved={settings.mail} email={email} onToast={onToast} />}
-      {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
-      {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
-      {settings.billing && <BillingSection saved={settings.billing} onToast={onToast} />}
-      {settings.traffic && <TrafficSection saved={settings.traffic} onToast={onToast} />}
-      {settings.wake && <BandsSection saved={settings.bands} onToast={onToast} />}
-      {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
-    </div>
+    <SavedKeysContext.Provider value={savedKeys}>
+      <div className="max-w-3xl space-y-8" key={round}>
+        <h2 className="text-xl font-semibold">Settings</h2>
+        {settings.google && <GoogleSection saved={settings.google} onToast={onToast} />}
+        <DefaultsSection saved={settings.transferDefaults} onToast={onToast} onDefaults={onDefaults} />
+        <McpSection onToast={onToast} />
+        <PasswordSection email={email} onToast={onToast} />
+        {settings.canSetMail && <MailSection saved={settings.mail} email={email} onToast={onToast} />}
+        {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
+        {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
+        {settings.billing && <BillingSection saved={settings.billing} onToast={onToast} />}
+        {settings.traffic && <TrafficSection saved={settings.traffic} onToast={onToast} />}
+        {settings.wake && <BandsSection saved={settings.bands} onToast={onToast} />}
+        {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
+      </div>
+    </SavedKeysContext.Provider>
   );
 }
 
@@ -90,6 +102,7 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
   const [secret, setSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [check, setCheck] = useState<GoogleCheck | null>(null);
+  const { refresh } = useContext(SavedKeysContext);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -101,6 +114,7 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
       setClientId(r.google.clientId);
       setSecret('');
       setCheck(r.check);
+      refresh();
     } catch (err) {
       onToast((err as Error).message);
     } finally {
@@ -117,15 +131,7 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
         </Labelled>
         <Labelled
           label="Client secret"
-          hint={
-            google.secretMask ? (
-              <>
-                Saved: <span className="font-mono text-slate-200">{google.secretMask}</span> Leave the field empty to keep it.
-              </>
-            ) : (
-              'No secret saved yet.'
-            )
-          }
+          hint={google.secretMask ? 'Leave the field empty to keep the saved one.' : 'No secret in use yet.'}
         >
           <PasswordInput
             className={input}
@@ -137,6 +143,7 @@ function GoogleSection({ saved, onToast }: SectionProps & { saved: NonNullable<S
             onChange={(e) => setSecret(e.target.value)}
           />
         </Labelled>
+        <KeyRow id="google" />
         <div className="text-sm space-y-1">
           <div className="text-slate-300">Redirect address</div>
           <div className="flex flex-wrap items-center gap-2">
@@ -177,6 +184,7 @@ function WakeSection({ saved, onToast }: SectionProps & { saved: WakeSettings | 
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  const { refresh } = useContext(SavedKeysContext);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -188,6 +196,7 @@ function WakeSection({ saved, onToast }: SectionProps & { saved: WakeSettings | 
       setProject(r.wake.project);
       setKey('');
       setStatus(r.status);
+      refresh();
     } catch (err) {
       onToast((err as Error).message);
     } finally {
@@ -216,9 +225,7 @@ function WakeSection({ saved, onToast }: SectionProps & { saved: WakeSettings | 
           label="Service account key (JSON)"
           hint={
             wake ? (
-              <>
-                Saved: <span className="font-mono text-slate-200">{wake.keyMask}</span> of {wake.email}. Leave the field empty to keep it.
-              </>
+              `The saved one is of ${wake.email}. Leave the field empty to keep it.`
             ) : (
               'Make a service account with the role Compute Instance Admin, add a JSON key to it, and paste the whole file here.'
             )
@@ -234,6 +241,7 @@ function WakeSection({ saved, onToast }: SectionProps & { saved: WakeSettings | 
             onChange={(e) => setKey(e.target.value)}
           />
         </Labelled>
+        <KeyRow id="wake" />
         <button className={save} disabled={busy}>
           {busy ? 'Checking with Google…' : 'Save and check'}
         </button>
@@ -254,6 +262,7 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
   const [plan, setPlan] = useState<'free' | 'paid'>(saved?.plan ?? 'free');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  const { refresh } = useContext(SavedKeysContext);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -266,6 +275,7 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
       setPlan(r.cloudflare.plan);
       setSecret('');
       setStatus(r.status);
+      refresh();
     } catch (err) {
       onToast((err as Error).message);
     } finally {
@@ -286,9 +296,7 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
           label="Secret"
           hint={
             cf ? (
-              <>
-                Saved: <span className="font-mono text-slate-200">{cf.secretMask}</span>. Leave the field empty to keep it.
-              </>
+              'Leave the field empty to keep the saved one.'
             ) : (
               'The TRANSFER_SECRET set on the Worker.'
             )
@@ -304,6 +312,7 @@ function CloudflareSection({ saved, onToast }: SectionProps & { saved: Cloudflar
             onChange={(e) => setSecret(e.target.value)}
           />
         </Labelled>
+        <KeyRow id="cloudflare" />
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium text-slate-200">Cloudflare plan</legend>
           <label className="flex items-start gap-2 text-sm text-slate-300">
@@ -349,9 +358,7 @@ function Status({ status }: { status: { text: string; color: string } | null }) 
 
 function SavedHint({ mask, empty }: { mask: string | null | undefined; empty: string }) {
   return mask ? (
-    <>
-      Saved: <span className="font-mono text-slate-200">{mask}</span>. Leave the field empty to keep it.
-    </>
+    <>Leave the field empty to keep the saved one.</>
   ) : (
     <>{empty}</>
   );
@@ -380,6 +387,7 @@ type BillingFormProps = SectionProps & { billing: BillingSettings; onSaved: (b: 
 function useBillingSave(onSaved: (b: BillingSettings) => void, onToast: (m: string) => void) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; color: string } | null>(null);
+  const { refresh } = useContext(SavedKeysContext);
   const run = async (save: () => Promise<{ billing: BillingSettings; bill: RouteBill }>, after: () => void) => {
     setBusy(true);
     setStatus(null);
@@ -388,6 +396,7 @@ function useBillingSave(onSaved: (b: BillingSettings) => void, onToast: (m: stri
       onSaved(r.billing);
       after();
       setStatus(billStatus(r.bill));
+      refresh();
     } catch (err) {
       onToast((err as Error).message);
     } finally {
@@ -441,6 +450,7 @@ function GoogleBilling({ billing, onSaved, onToast }: BillingFormProps) {
           onChange={(e) => setKey(e.target.value)}
         />
       </Labelled>
+      <KeyRow id="billing-google" />
       <div className="flex flex-wrap gap-3">
         <button className={save} disabled={busy}>
           {busy ? 'Reading the bill…' : 'Save and read'}
@@ -507,6 +517,7 @@ function OracleBilling({ billing, onSaved, onToast }: BillingFormProps) {
           onChange={(e) => setKey(e.target.value)}
         />
       </Labelled>
+      <KeyRow id="billing-oracle" />
       <button className={save} disabled={busy}>
         {busy ? 'Reading the bill…' : 'Save and read'}
       </button>
@@ -544,6 +555,7 @@ function CloudflareBilling({ billing, onSaved, onToast }: BillingFormProps) {
           onChange={(e) => setToken(e.target.value)}
         />
       </Labelled>
+      <KeyRow id="billing-cloudflare" />
       <button className={save} disabled={busy}>
         {busy ? 'Reading the bill…' : 'Save and read'}
       </button>
@@ -644,6 +656,7 @@ function MailSection({ saved, email, onToast }: SectionProps & { saved: MailSett
   const [testTo, setTestTo] = useState(email);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { refresh } = useContext(SavedKeysContext);
   const run = async (work: () => Promise<void>) => {
     setBusy(true);
     setError(null);
@@ -661,15 +674,10 @@ function MailSection({ saved, email, onToast }: SectionProps & { saved: MailSett
       const r = await api.saveMail({ host, port: Number(port), user, from, pass: pass || undefined, testTo });
       setMail(r.mail);
       setPass('');
+      refresh();
       onToast(`Email saved. A test email was sent to ${testTo}.`);
     });
   };
-  const remove = () =>
-    void run(async () => {
-      await api.removeMail();
-      setMail(null);
-      onToast('Email removed. Codes go to the server log again.');
-    });
   return (
     <Section
       title="Email (SMTP)"
@@ -686,7 +694,7 @@ function MailSection({ saved, email, onToast }: SectionProps & { saved: MailSett
           <Labelled label="Username" hint="As your mail service gives it: emailapikey for ZeptoMail, the full address for a mailbox.">
             <input className={input} required autoComplete="off" value={user} onChange={(e) => setUser(e.target.value)} />
           </Labelled>
-          <Labelled label="Password or token" hint={mail?.passMask ? `Saved: ${mail.passMask}. Leave empty to keep it.` : undefined}>
+          <Labelled label="Password or token" hint={mail?.passMask ? 'Leave empty to keep the saved one.' : undefined}>
             <PasswordInput
               className="bg-slate-800 border border-slate-700 rounded px-3 py-2"
               autoComplete="new-password"
@@ -702,6 +710,7 @@ function MailSection({ saved, email, onToast }: SectionProps & { saved: MailSett
             <input className={input} type="email" required value={testTo} onChange={(e) => setTestTo(e.target.value)} />
           </Labelled>
         </div>
+        <KeyRow id="mail" />
         {error && (
           <p role="alert" className="text-sm text-red-400">
             {error}
@@ -711,11 +720,6 @@ function MailSection({ saved, email, onToast }: SectionProps & { saved: MailSett
           <button className={save} disabled={busy}>
             {busy ? 'Sending a test…' : 'Test and save'}
           </button>
-          {mail && (
-            <button type="button" className="px-4 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 disabled:opacity-40" disabled={busy} onClick={remove}>
-              Remove
-            </button>
-          )}
         </div>
       </form>
     </Section>

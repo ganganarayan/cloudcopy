@@ -91,7 +91,11 @@ an env var for something the settings UI owns. Never tell the owner to use SSH, 
 command or host variables to enter a key: it goes into Settings.
 
 - A saved secret shows its first 4 and last 4 characters (only dots when it is
-  shorter than 16). It is stored encrypted and never sent to the browser in full.
+  shorter than 16). It is stored encrypted. The page never holds the full value: only a click on
+  View or Copy fetches it, for the super admin alone.
+- Every saved key has the same four buttons (KeyRow in apps/web, keys.service.ts): View, Copy (also
+  while hidden), Disable or Enable, and Delete. A new kind of key gets a row there too. A disabled key
+  stays saved and counts as not set; the app never uses another key in its place.
 - Every password or secret field has an eye button (PasswordInput in apps/web).
 - Settings work at once, without a restart.
 

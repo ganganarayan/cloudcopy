@@ -196,7 +196,17 @@ export interface Settings {
   /** Only for the super admin. The password itself never leaves the server. */
   mail: MailSettings | null;
   canSetMail: boolean;
+  /** Only for the super admin: every saved key, never its value. */
+  keys: SavedKey[];
 }
+/** A key saved in Settings. */
+export interface SavedKey {
+  id: string;
+  label: string;
+  mask: string;
+  off: boolean;
+}
+export type KeyStep = 'reveal' | 'enable' | 'disable' | 'delete';
 export interface MailSettings {
   host: string;
   port: number;
@@ -351,7 +361,9 @@ export const api = {
     putJson('/settings/billing/cloudflare', input).then((r) => json<{ billing: BillingSettings; bill: RouteBill }>(r)),
   saveMail: (input: { host: string; port: number; user: string; from: string; pass?: string; testTo: string }) =>
     putJson('/settings/mail', input).then((r) => json<{ mail: MailSettings }>(r)),
-  removeMail: () => fetch(`${base}/settings/mail`, { method: 'DELETE' }).then((r) => json(r)),
+  /** Only reveal answers with the key itself. */
+  keyAction: (id: string, step: KeyStep) =>
+    fetch(`${base}/settings/keys/${id}/${step}`, { method: 'POST' }).then((r) => json<{ value?: string }>(r)),
   saveTraffic: (limitGb: number) => putJson('/settings/traffic', { limitGb }).then((r) => json<{ traffic: Traffic }>(r)),
   saveBands: (bands: SplitBands) => putJson('/settings/bands', bands).then((r) => json<{ bands: SplitBands }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>

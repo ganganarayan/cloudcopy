@@ -32,6 +32,8 @@ interface Saved extends Machine {
   keyId: string;
   /** The whole key file, AES-256-GCM sealed, base64. */
   sealed: string;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 
 export interface WakeView extends Machine {
@@ -70,7 +72,7 @@ export class ServerWake {
     this.tickedAt = Date.now();
     for (const kind of WAKEABLE) {
       try {
-        if (await this.saved(kind)) await this.check(kind);
+        if (await this.active(kind)) await this.check(kind);
       } catch (err) {
         this.log.warn('system', 'transfer server not woken', { server: kind, err: (err as Error).message });
       }
@@ -95,14 +97,20 @@ export class ServerWake {
     return (row?.value as Saved | undefined) ?? null;
   }
 
-  /** For Settings. The key itself never leaves the server. */
+  /** The saved key, unless it is disabled. */
+  private async active(kind: TransferServer): Promise<Saved | null> {
+    const s = await this.saved(kind);
+    return s?.off ? null : s;
+  }
+
+  /** For Settings. The key itself leaves the server only through View and Copy (keys.service.ts). */
   async view(kind: TransferServer): Promise<WakeView | null> {
     const s = await this.saved(kind);
     return s ? { project: s.project, zone: s.zone, instance: s.instance, email: s.email, keyMask: maskSecret(s.keyId) } : null;
   }
 
   async configured(kind: TransferServer): Promise<boolean> {
-    return !this.local && WAKEABLE.includes(kind) && (await this.saved(kind)) !== null;
+    return !this.local && WAKEABLE.includes(kind) && (await this.active(kind)) !== null;
   }
 
   /**
@@ -134,6 +142,7 @@ export class ServerWake {
       keyId: serviceKey.private_key_id ?? serviceKey.client_email,
       sealed: sealSecret(JSON.stringify(serviceKey), this.secretKey).toString('base64'),
     };
+    if (before?.off && !input.key) value.off = true; // only a new key switches it on again
     const changed = { value, updatedAt: new Date(), updatedBy: by };
     await this.db.insert(settings).values({ key: key(kind), ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
     this.log.info('system', 'wake settings saved', { server: kind, by });
@@ -142,7 +151,7 @@ export class ServerWake {
 
   /** The saved key of a server's machine, for the billing export, which may use the same service account. */
   async serviceKey(kind: TransferServer): Promise<ServiceKey | null> {
-    const s = await this.saved(kind);
+    const s = await this.active(kind);
     return s ? this.open(s) : null;
   }
 
@@ -198,7 +207,7 @@ export class ServerWake {
       .where(eq(transferServers.kind, kind));
     if (seen?.online) return;
     if (Date.now() - (this.askedAt.get(kind) ?? 0) < START_EVERY_MS) return;
-    const s = await this.saved(kind);
+    const s = await this.active(kind);
     if (!s) return;
     this.askedAt.set(kind, Date.now());
     const before = await startMachine(this.open(s), s);

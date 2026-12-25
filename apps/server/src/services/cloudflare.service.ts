@@ -52,6 +52,8 @@ interface Saved {
   mask: string;
   /** Missing on routes saved before the choice existed: those were set up on the free plan. */
   plan?: CloudflarePlan;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 
 export interface CloudflareView {
@@ -112,11 +114,19 @@ export class CloudflareRoute {
   async config(): Promise<CloudflareConfig | null> {
     if (this.cached && Date.now() - this.cached.at < 60_000) return this.cached.value;
     const s = await this.saved();
-    const value = s
-      ? { url: s.url, secret: openSecret(Buffer.from(s.sealed, 'base64'), this.secretKey).toString('utf8'), plan: s.plan ?? 'free' }
-      : null;
+    const value = s && !s.off ? { url: s.url, secret: this.open(s), plan: s.plan ?? 'free' } : null;
     this.cached = { at: Date.now(), value };
     return value;
+  }
+
+  private open(s: Saved): string {
+    return openSecret(Buffer.from(s.sealed, 'base64'), this.secretKey).toString('utf8');
+  }
+
+  /** The saved secret was disabled, enabled or deleted: read it again now. */
+  changed(): void {
+    this.cached = null;
+    this.health = { at: 0, ok: false, message: '' };
   }
 
   async view(): Promise<CloudflareView | null> {
@@ -128,11 +138,13 @@ export class CloudflareRoute {
   async save(input: { url: string; secret?: string; plan: CloudflarePlan }, by: string): Promise<{ view: CloudflareView; message: string }> {
     const url = input.url.trim().replace(/\/+$/, '');
     if (!/^https:\/\/[^\s/]+(\/[^\s]*)?$/.test(url)) throw new Error('Enter the Worker address, starting with https://');
-    const secret = input.secret?.trim() || (await this.config())?.secret;
+    const before = await this.saved();
+    const secret = input.secret?.trim() || (before && this.open(before));
     if (!secret) throw new Error('Enter the secret');
     const check = await this.check({ url, secret });
     if (!check.ok) throw new Error(check.message);
     const value: Saved = { url, sealed: sealSecret(secret, this.secretKey).toString('base64'), mask: maskSecret(secret), plan: input.plan };
+    if (before?.off && !input.secret?.trim()) value.off = true; // only a new secret switches it on again
     const changed = { value, updatedAt: new Date(), updatedBy: by };
     await this.db.insert(settings).values({ key: KEY, ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
     this.cached = null;

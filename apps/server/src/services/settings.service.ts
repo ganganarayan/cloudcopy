@@ -16,8 +16,10 @@ const MAX_FILES = 16;
 
 interface SavedGoogle {
   clientId: string;
-  /** AES-256-GCM sealed, base64. */
+  /** AES-256-GCM sealed, base64. Empty once deleted. */
   secret: string;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 /** The most Cloud Copy uploads into one Google account in 24 hours: 10 GB under Google's 750. */
 export const MAX_DAILY_CAP_GB = 740;
@@ -64,6 +66,10 @@ export class SettingsService {
     this.config.engine.bands = bands ? bandsFromMb(bands.smallMb, bands.bigMb) : { ...DEFAULT_BANDS };
     const google = saved.get(GOOGLE) as SavedGoogle | undefined;
     if (!google) return null;
+    if (!google.secret || google.off) {
+      this.applyGoogle(google.clientId, undefined);
+      return null;
+    }
     try {
       const secret = openSecret(Buffer.from(google.secret, 'base64'), this.key).toString('utf8');
       this.applyGoogle(google.clientId, secret);
@@ -157,7 +163,7 @@ export class SettingsService {
     await this.put(defaultsKey(userId), { ...value, operation: 'copy' }, userId);
   }
 
-  private applyGoogle(clientId: string, secret: string): void {
+  private applyGoogle(clientId: string, secret: string | undefined): void {
     this.config.GOOGLE_CLIENT_ID = clientId;
     this.config.GOOGLE_CLIENT_SECRET = secret;
   }

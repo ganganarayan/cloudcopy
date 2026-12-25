@@ -46,6 +46,8 @@ interface SavedGoogle {
   sealedKey?: string;
   keyEmail?: string;
   keyId?: string;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 interface SavedOracle {
   tenancy: string;
@@ -54,11 +56,15 @@ interface SavedOracle {
   region: string;
   sealedKey: string;
   keyMask: string;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 interface SavedCloudflare {
   accountId: string;
   sealedToken: string;
   tokenMask: string;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 interface Saved {
   google?: SavedGoogle;
@@ -231,6 +237,7 @@ export class BillingService {
       google.sealedKey = s.google.sealedKey;
       google.keyEmail = s.google.keyEmail;
       google.keyId = s.google.keyId;
+      if (s.google.off) google.off = true; // only a new key switches it on again
     }
     await this.put({ ...s, google }, by);
     return this.refresh('google');
@@ -251,7 +258,7 @@ export class BillingService {
       keyMask = maskSecret(pemBody(input.key));
     }
     if (!sealedKey || !keyMask) throw new Error('Paste the private key of the API key');
-    await this.put({ ...s, oracle: { tenancy: input.tenancy, user: input.user, fingerprint: input.fingerprint, region: input.region, sealedKey, keyMask } }, by);
+    await this.put({ ...s, oracle: { tenancy: input.tenancy, user: input.user, fingerprint: input.fingerprint, region: input.region, sealedKey, keyMask, ...(s.oracle?.off && !input.key ? { off: true } : {}) } }, by);
     return this.refresh('oracle');
   }
 
@@ -260,7 +267,7 @@ export class BillingService {
     const sealedToken = input.token ? this.seal(input.token) : s.cloudflare?.sealedToken;
     const tokenMask = input.token ? maskSecret(input.token) : s.cloudflare?.tokenMask;
     if (!sealedToken || !tokenMask) throw new Error('Paste the API token');
-    await this.put({ ...s, cloudflare: { accountId: input.accountId, sealedToken, tokenMask } }, by);
+    await this.put({ ...s, cloudflare: { accountId: input.accountId, sealedToken, tokenMask, ...(s.cloudflare?.off && !input.token ? { off: true } : {}) } }, by);
     return this.refresh('cloudflare');
   }
 
@@ -298,6 +305,7 @@ export class BillingService {
     const none = (note: string): RouteBill => ({ ...base, amount: null, currency: null, asOf: null, note });
     try {
       const s = await this.saved();
+      if (s[route]?.off) return none('The key is disabled in Settings');
       if (route === 'google') return { ...base, ...(await this.readGoogle(s.google, now)) };
       if (route === 'oracle') return s.oracle ? { ...base, ...(await this.readOracle(s.oracle, now)) } : none('No Oracle API key in Settings');
       return s.cloudflare ? { ...base, ...(await this.readCloudflare(s.cloudflare, now)) } : none('No Cloudflare token in Settings');

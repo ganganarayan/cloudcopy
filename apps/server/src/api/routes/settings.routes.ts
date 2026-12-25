@@ -6,6 +6,7 @@ import { transferOptionsSchema } from '../../engine/options.js';
 import type { AppContext } from '../server.js';
 import { MAX_TRAFFIC_LIMIT_GB, TrafficGuard } from '../../services/traffic-guard.service.js';
 import { MAX_DAILY_CAP_GB } from '../../services/settings.service.js';
+import { KEY_IDS, KeysService } from '../../services/keys.service.js';
 
 const googleBody = z.object({
   clientId: z.string().trim().regex(/^[\w-]+\.apps\.googleusercontent\.com$/),
@@ -25,6 +26,14 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
   };
 
   const traffic = new TrafficGuard(ctx.db);
+  const keys = new KeysService(ctx.config, ctx.db);
+
+  /** Connected Drives hold on to the old Google keys for a while. Let them pick up the new ones. */
+  const googleChanged = async () => {
+    const drives = await ctx.db.select({ id: providerAccounts.id }).from(providerAccounts).where(eq(providerAccounts.providerId, 'gdrive'));
+    for (const d of drives) ctx.engine.getRegistry().invalidate(d.id);
+    ctx.engine.settingsChanged();
+  };
 
   app.get('/settings', async (req) => {
     const admin = req.user.role === 'super_admin';
@@ -39,7 +48,29 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       traffic: admin ? await traffic.view() : null,
       mail: admin ? await ctx.mail.view() : null,
       canSetMail: admin,
+      keys: admin ? await keys.list() : [],
     };
+  });
+
+  // View, copy, enable or disable, and delete a saved key. Only reveal answers with the key itself.
+  app.post('/settings/keys/:id/:step', superAdminOnly, async (req, reply) => {
+    const p = z.object({ id: z.enum(KEY_IDS), step: z.enum(['reveal', 'enable', 'disable', 'delete']) }).safeParse(req.params);
+    if (!p.success) return reply.status(404).send({ statusCode: 404, error: 'NotFound', message: 'Unknown key' });
+    const { id, step } = p.data;
+    const done = await keys.act(id, step, req.user.id);
+    if (!done) return bad(reply, 'This key is not saved any more, or it cannot be read. Reload the page.');
+    if (step !== 'reveal') {
+      if (id === 'google') {
+        await settings.load();
+        await googleChanged();
+      }
+      if (id === 'cloudflare') ctx.cloudflare.changed();
+      if (id === 'wake' || id === 'billing-google') void ctx.billing.refresh('google');
+      if (id === 'billing-oracle') void ctx.billing.refresh('oracle');
+      if (id === 'billing-cloudflare') void ctx.billing.refresh('cloudflare');
+    }
+    ctx.log.info('system', `saved key: ${step}`, { key: id, by: req.user.id });
+    return reply.header('cache-control', 'no-store').send(done);
   });
 
   app.put('/settings/transfer-defaults', async (req, reply) => {
@@ -63,10 +94,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     if (!(await settings.saveGoogle(b.data.clientId, b.data.clientSecret, req.user.id))) {
       return bad(reply, 'Enter the client secret that belongs to this client ID');
     }
-    // Connected Drives hold on to the old keys for a while. Let them pick up the new ones.
-    const drives = await ctx.db.select({ id: providerAccounts.id }).from(providerAccounts).where(eq(providerAccounts.providerId, 'gdrive'));
-    for (const d of drives) ctx.engine.getRegistry().invalidate(d.id);
-    ctx.engine.settingsChanged();
+    await googleChanged();
     ctx.log.info('auth', 'Google client settings saved', { by: req.user.id });
     return { google: settings.google(), check: await settings.checkGoogle() };
   });

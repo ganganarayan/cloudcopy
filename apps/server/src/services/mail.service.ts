@@ -17,6 +17,8 @@ interface SavedMail {
   /** AES-256-GCM sealed, base64. */
   pass: string;
   from: string;
+  /** Disabled in Settings: kept, but not used. */
+  off?: boolean;
 }
 export interface MailView {
   host: string;
@@ -83,13 +85,14 @@ export class MailService {
   async view(): Promise<MailView | null> {
     const saved = await this.saved();
     if (!saved) return null;
-    const { pass: _sealed, ...rest } = saved;
+    const { pass: _sealed, off: _off, ...rest } = saved;
     const pass = this.open(saved);
     return { ...rest, passMask: pass && maskSecret(pass) };
   }
 
   async configured(): Promise<boolean> {
-    return (await this.saved()) !== null;
+    const saved = await this.saved();
+    return saved !== null && !saved.off;
   }
 
   /** Sends a test email with the new details first, and saves them only when that works. */
@@ -108,6 +111,7 @@ export class MailService {
       throw new Error(`Not saved, the test email could not be sent: ${(err as Error).message}`);
     }
     const value: SavedMail = { ...rest, pass: sealSecret(pass, this.key).toString('base64') };
+    if (old?.off && !newPass) value.off = true; // only a new password switches it on again
     const changed = { value, updatedAt: new Date(), updatedBy: by };
     await this.db.insert(settings).values({ key: KEY, ...changed }).onConflictDoUpdate({ target: settings.key, set: changed });
     return this.view();
@@ -120,6 +124,7 @@ export class MailService {
   async send(message: Message): Promise<void> {
     const saved = await this.saved();
     if (!saved) throw new Error('email is not set up');
+    if (saved.off) throw new Error('the SMTP password is disabled in Settings');
     const pass = this.open(saved);
     if (!pass) throw new Error('the saved SMTP password cannot be read, enter it again in Settings');
     await this.deliver({ host: saved.host, port: saved.port, user: saved.user, pass }, { ...message, from: saved.from });
