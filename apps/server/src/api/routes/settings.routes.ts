@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { providerAccounts } from '../../db/schema.js';
 import { transferOptionsSchema } from '../../engine/options.js';
 import type { AppContext } from '../server.js';
+import { MAX_TRAFFIC_LIMIT_GB, TrafficGuard } from '../../services/traffic-guard.service.js';
 import { MAX_DAILY_CAP_GB } from '../../services/settings.service.js';
 
 const googleBody = z.object({
@@ -23,6 +24,8 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     },
   };
 
+  const traffic = new TrafficGuard(ctx.db);
+
   app.get('/settings', async (req) => {
     const admin = req.user.role === 'super_admin';
     return {
@@ -33,6 +36,7 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
       cloudflare: admin ? await ctx.cloudflare.view() : null,
       billing: admin ? await ctx.billing.view() : null,
       bands: settings.bands(),
+      traffic: admin ? await traffic.view() : null,
       mail: admin ? await ctx.mail.view() : null,
       canSetMail: admin,
     };
@@ -206,6 +210,14 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: AppContext): v
     await settings.saveBands(b.data, req.user.id);
     ctx.engine.settingsChanged(); // the transfer servers read them again at once
     return { bands: settings.bands() };
+  });
+
+  // How much of the Hostinger server's monthly traffic its transfer route may use.
+  app.put('/settings/traffic', superAdminOnly, async (req, reply) => {
+    const b = z.object({ limitGb: z.number().min(1).max(MAX_TRAFFIC_LIMIT_GB) }).safeParse(req.body);
+    if (!b.success) return bad(reply, `Enter a monthly limit of 1 to ${MAX_TRAFFIC_LIMIT_GB} GB`);
+    await traffic.saveLimit(b.data.limitGb, req.user.id);
+    return { traffic: await traffic.view() };
   });
 
   app.put('/settings/limits', superAdminOnly, async (req, reply) => {

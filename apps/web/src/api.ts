@@ -191,6 +191,8 @@ export interface Settings {
   billing: BillingSettings | null;
   /** Where "Google, Oracle and Cloudflare, by file size" divides a transfer. */
   bands: SplitBands;
+  /** Only for the super admin. The Hostinger route's traffic of this month. */
+  traffic: Traffic | null;
   /** Only for the super admin. The password itself never leaves the server. */
   mail: MailSettings | null;
   canSetMail: boolean;
@@ -201,6 +203,13 @@ export interface MailSettings {
   user: string;
   from: string;
   passMask: string | null;
+}
+/** In and out both count. At the limit the route's transfers go to Google Cloud until the next month. */
+export interface Traffic {
+  month: string;
+  usedGb: number;
+  limitGb: number;
+  reached: boolean;
 }
 /** Up to smallMb: Cloudflare. Over bigMb: Google. Oracle in between. */
 export interface SplitBands {
@@ -293,6 +302,7 @@ export interface ServerList {
   selected: string;
   servers: { kind: string; label: string; online: boolean; wakes: boolean; lastSeenAt: string | null; commit: string | null }[];
   bands: SplitBands;
+  trafficReached: boolean;
 }
 
 /** Fired when the server no longer recognises this browser's session. */
@@ -342,6 +352,7 @@ export const api = {
   saveMail: (input: { host: string; port: number; user: string; from: string; pass?: string; testTo: string }) =>
     putJson('/settings/mail', input).then((r) => json<{ mail: MailSettings }>(r)),
   removeMail: () => fetch(`${base}/settings/mail`, { method: 'DELETE' }).then((r) => json(r)),
+  saveTraffic: (limitGb: number) => putJson('/settings/traffic', { limitGb }).then((r) => json<{ traffic: Traffic }>(r)),
   saveBands: (bands: SplitBands) => putJson('/settings/bands', bands).then((r) => json<{ bands: SplitBands }>(r)),
   saveLimits: (maxFiles: number, dailyCapGb: number) =>
     putJson('/settings/limits', { maxFiles, dailyCapGb })

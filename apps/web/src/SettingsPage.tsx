@@ -1,5 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, formatIST, formatMoney, type BillingSettings, type RouteBill, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands, type MailSettings } from './api.js';
+import { api, formatIST, formatMoney, type BillingSettings, type RouteBill, type GoogleCheck, type McpStatus, type Settings, type TransferOptions, type WakeSettings, type CloudflareSettings, type SplitBands,
+  type MailSettings,
+  type Traffic,
+} from './api.js';
 import { PasswordInput } from './PasswordInput.js';
 import { TransferOptionsPanel } from './TransferOptions.js';
 
@@ -37,6 +40,7 @@ export function SettingsPage({ email, onToast, onDefaults }: SectionProps & { em
       {settings.wake && <WakeSection saved={settings.wake.google} onToast={onToast} />}
       {settings.wake && <CloudflareSection saved={settings.cloudflare} onToast={onToast} />}
       {settings.billing && <BillingSection saved={settings.billing} onToast={onToast} />}
+      {settings.traffic && <TrafficSection saved={settings.traffic} onToast={onToast} />}
       {settings.wake && <BandsSection saved={settings.bands} onToast={onToast} />}
       {settings.limits && <LimitsSection saved={settings.limits} onToast={onToast} />}
     </div>
@@ -545,6 +549,47 @@ function CloudflareBilling({ billing, onSaved, onToast }: BillingFormProps) {
       </button>
       <Status status={status} />
     </form>
+  );
+}
+
+/** How much of the Hostinger server's monthly traffic its transfer route may use. */
+function TrafficSection({ saved, onToast }: SectionProps & { saved: Traffic }) {
+  const [traffic, setTraffic] = useState(saved);
+  const [limit, setLimit] = useState(String(saved.limitGb));
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const r = await api.saveTraffic(Number(limit));
+      setTraffic(r.traffic);
+      setLimit(String(r.traffic.limitGb));
+      onToast('Monthly limit saved.');
+    } catch (err) {
+      onToast((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const [year, month] = traffic.month.split('-');
+  return (
+    <Section
+      title="Hostinger route: monthly traffic"
+      text="The live apps run on the same server, and Hostinger slows the whole server down once its traffic for the month is used up. At this limit the Hostinger route takes no new files and its transfers go on at Google Cloud. Downloads and uploads both count, so a copied file counts twice."
+    >
+      <p className="text-sm" role="status">
+        <span aria-hidden="true">{traffic.reached ? '🟡' : '🟢'}</span> Used in {month}-{year}: {traffic.usedGb.toLocaleString('en-IN', { maximumFractionDigits: 1 })} GB of{' '}
+        {traffic.limitGb.toLocaleString('en-IN')} GB
+      </p>
+      <form onSubmit={submit} className="space-y-4">
+        <Labelled label="Monthly limit (GB)" hint="Up to 7,000. The plan includes 8,000 GB for everything on the server.">
+          <input className={input} type="number" required min={1} max={7000} step="any" value={limit} onChange={(e) => setLimit(e.target.value)} />
+        </Labelled>
+        <button className={save} disabled={busy}>
+          {busy ? 'Saving…' : 'Save monthly limit'}
+        </button>
+      </form>
+    </Section>
   );
 }
 

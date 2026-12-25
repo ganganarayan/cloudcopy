@@ -7,6 +7,7 @@ import { listenSignals, sendSignals, type NewsSignal, type WorkSignal } from './
 import { EventService } from './services/event.service.js';
 import type { LogService } from './services/log.service.js';
 import type { SettingsService } from './services/settings.service.js';
+import { TrafficGuard } from './services/traffic-guard.service.js';
 import { TransferServers, type TransferServer } from './services/transfer-servers.service.js';
 
 const NEWS_MS = 1000;
@@ -15,6 +16,8 @@ const LIVE_EVERY = 2;
 const REPORT_EVERY = 5;
 /** Saved settings are read again this often, in case the message about a change got lost. */
 const SETTINGS_EVERY = 60;
+/** Hostinger only: its monthly traffic is counted, and checked against the limit, this often. */
+const TRAFFIC_EVERY = 15;
 
 interface Parts {
   config: AppConfig;
@@ -55,6 +58,23 @@ export async function startWorker(server: TransferServer, p: Parts): Promise<() 
       (err: Error) => p.log.warn('system', 'settings not read', { err: err.message }),
     );
 
+  const traffic = server === 'hostinger' ? new TrafficGuard(p.db) : null;
+  /** At the monthly limit: take nothing new, and give what is open to Google. */
+  const guard = async () => {
+    if (!traffic) return;
+    await traffic.measure();
+    const t = await traffic.view();
+    if (t.reached !== p.engine.draining) {
+      p.engine.draining = t.reached;
+      p.log.warn('system', t.reached ? 'monthly traffic limit reached, transfers go to Google Cloud' : 'monthly traffic is under the limit again', { ...t });
+    }
+    if (!t.reached) return;
+    const moved = await p.engine.handOver('google');
+    if (moved > 0) p.log.warn('system', 'transfers handed to Google Cloud', { count: moved });
+  };
+  // Before the engine takes any work: a restart must not start files past the limit.
+  await guard();
+
   await p.engine.start();
   await servers.report(server, commit);
   const stopListening = listenSignals<WorkSignal>(p.config.DATABASE_URL, 'work', (s) => {
@@ -75,6 +95,7 @@ export async function startWorker(server: TransferServer, p: Parts): Promise<() 
     await sendSignals(p.db, 'news', out);
     if (round % REPORT_EVERY === 0) await servers.report(server, commit);
     if (round % SETTINGS_EVERY === 0) await loadSettings();
+    if (round % TRAFFIC_EVERY === 0) await guard();
   };
   let sending = false;
   const timer = setInterval(() => {

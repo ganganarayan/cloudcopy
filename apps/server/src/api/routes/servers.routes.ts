@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { TrafficGuard } from '../../services/traffic-guard.service.js';
 import { RUN_CHOICES, TransferServers } from '../../services/transfer-servers.service.js';
 import type { AppContext } from '../server.js';
 
@@ -13,6 +14,8 @@ export function registerServerRoutes(app: FastifyInstance, ctx: AppContext): voi
     servers: await servers.list(),
     /** Where "Google, Oracle and Cloudflare, by file size" divides a transfer. */
     bands: ctx.settings.bands(),
+    /** Hostinger used its traffic of this month: its transfers go to Google Cloud. */
+    trafficReached: (await new TrafficGuard(ctx.db).view()).reached,
   });
 
   app.get('/servers', (req) => list(req.user.id));

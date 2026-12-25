@@ -3,6 +3,7 @@ import type { Db } from '../db/client.js';
 import { settings, transferServers } from '../db/schema.js';
 import type { ServerWake } from './server-wake.service.js';
 import type { CloudflareRoute } from './cloudflare.service.js';
+import { TrafficGuard } from './traffic-guard.service.js';
 
 /**
  * Routes that can carry a transfer. The app itself never carries file data: it goes from
@@ -104,6 +105,8 @@ export class TransferServers {
       return { refused: 'Cloudflare carries only MEGA to Google Drive. Choose Hostinger, Google Cloud or Oracle Cloud under "Run transfers on" for this one.' };
     }
     const list = await this.list();
+    // Over its monthly traffic, Hostinger's transfers go to Google Cloud until the next month.
+    if (choice === 'hostinger' && (await new TrafficGuard(this.db).view()).reached) choice = 'google';
     if (choice === 'auto') {
       const machines = list.filter((s) => (SPLIT_MACHINES as readonly string[]).includes(s.kind));
       const pick = machines.find((s) => s.online) ?? machines.find((s) => s.wakes);

@@ -82,6 +82,8 @@ export function ServerPicker({ onError }: { onError: (message: string) => void }
           ? `For new transfers: these three at once. Files up to ${list.bands.smallMb} MB go through Cloudflare, up to ${list.bands.bigMb} MB on Oracle Cloud, bigger ones on Google Cloud; a route with nothing left in its sizes takes the nearest ones. Cloudflare only carries MEGA to Google Drive: for other pairs Google and Oracle split the files at ${list.bands.bigMb} MB.`
           : list.selected === 'cloudflare'
           ? 'For new transfers from MEGA to Google Drive. The files go through a Cloudflare Worker, straight from cloud to cloud.'
+          : list.selected === 'hostinger' && list.trafficReached
+          ? 'Hostinger has used its traffic for this month, so new transfers go through Google Cloud until the next month starts.'
           : 'For new transfers. Files go straight from cloud to cloud through this server.'}
       </p>
     </div>

@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import { createDb, type DbHandle } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { seedProviders } from '../src/db/seed.js';
-import { jobFiles, jobs, providerAccounts, users } from '../src/db/schema.js';
+import { jobFiles, jobs, providerAccounts, settings, users } from '../src/db/schema.js';
 import { TransferEngine } from '../src/engine/engine.js';
 import { createMetrics } from '../src/observability/metrics.js';
 import { ProgressBus } from '../src/realtime/bus.js';
@@ -18,6 +18,7 @@ import { listenSignals, sendSignals, type NewsSignal } from '../src/realtime/sig
 import { EventService } from '../src/services/event.service.js';
 import { LogService } from '../src/services/log.service.js';
 import { SettingsService } from '../src/services/settings.service.js';
+import { TrafficGuard } from '../src/services/traffic-guard.service.js';
 import { TransferServers, type TransferServer } from '../src/services/transfer-servers.service.js';
 import { startWorker } from '../src/worker.js';
 import { FakeDestProvider, FakeRegistry, FakeSourceProvider } from './fakes.js';
@@ -164,6 +165,47 @@ describe('transfer servers behind one app', () => {
       expect(await state(id)).toBe('cancelled');
     } finally {
       await Promise.all([app.stop(), server.stop()]);
+    }
+  });
+
+  it('counts traffic by month, through restarts and a new month', async () => {
+    let bytes = 100e9;
+    let now = new Date('2026-12-31T10:00:00Z');
+    const guard = () => new TrafficGuard(handle.db, async () => bytes, () => now);
+    const first = guard();
+    await first.measure();
+    bytes = 150e9;
+    await first.measure();
+    expect(await first.view()).toMatchObject({ month: '2026-12', usedGb: 150, reached: false });
+    bytes = 10e9; // the container started again: its counter too
+    const second = guard();
+    await second.measure();
+    expect((await second.view()).usedGb).toBe(160);
+    await second.saveLimit(160, userId);
+    expect((await second.view()).reached).toBe(true);
+    now = new Date('2027-01-01T00:00:00Z');
+    expect(await second.view()).toMatchObject({ month: '2027-01', usedGb: 0, reached: false });
+    await handle.db.delete(settings);
+  });
+
+  it('hands the transfers of Hostinger to Google at the monthly limit', async () => {
+    const source = new FakeSourceProvider();
+    source.addFile('f', 300_000);
+    const dest = new FakeDestProvider();
+    const never = new FakeDestProvider();
+    const app = makeApp();
+    await new TrafficGuard(handle.db).saveLimit(0, userId); // any traffic is over it
+    const id = await order(app.engine, 'hostinger');
+    const hostinger = await makeServer('hostinger', source, never);
+    const google = await makeServer('google', source, dest);
+    try {
+      expect(await new TransferServers(handle.db).place('hostinger', {})).toEqual({ server: 'google' });
+      await until(() => state(id), (s) => s === 'completed', 'the transfer on Google');
+      expect(never.calls).toEqual([]);
+      expect(dest.tree('root')).toHaveLength(1);
+    } finally {
+      await Promise.all([app.stop(), hostinger.stop(), google.stop()]);
+      await handle.db.delete(settings);
     }
   });
 

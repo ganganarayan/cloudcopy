@@ -188,6 +188,10 @@ export class TransferEngine {
    * Worker moves the bytes, this process only gives instructions, so many files cost little.
    */
   filesAtOnce?: number;
+
+  /** Set: takes no new files. Those under way still finish. */
+  draining = false;
+
   private get maxFiles(): number {
     return this.filesAtOnce ?? this.config.engine.maxFiles;
   }
@@ -278,7 +282,7 @@ export class TransferEngine {
   private async look(): Promise<void> {
     if (this.role.kind === 'server' && this.running) {
       try {
-        const fresh = await this.db.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.state, 'queued'), this.mine));
+        const fresh = this.draining ? [] : await this.db.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.state, 'queued'), this.mine));
         for (const { id } of fresh) this.prepare(id);
         if (Date.now() - this.tidiedAt > TIDY_MS) {
           this.tidiedAt = Date.now();
@@ -849,6 +853,21 @@ export class TransferEngine {
     }
   }
 
+  /**
+   * Gives the open transfers of this server to another one, once nothing of them is under way
+   * here: the other server would otherwise put files back in line that are still being sent.
+   * Set `draining` first. Returns how many were given away.
+   */
+  async handOver(to: TransferServer): Promise<number> {
+    if (this.role.kind !== 'server' || !this.draining || this.pumping || this.active.size > 0 || this.preparing.size > 0) return 0;
+    const moved = await this.db
+      .update(jobs)
+      .set({ server: to, updatedAt: new Date() })
+      .where(and(eq(jobs.server, this.role.name), inArray(jobs.state, [...UNPLANNED, 'running', 'retrying', 'paused'])))
+      .returning({ id: jobs.id });
+    return moved.length;
+  }
+
   /** One look for work at a time; a look asked for meanwhile runs right after. */
   private async claimFiles(): Promise<void> {
     if (this.pumping) {
@@ -867,7 +886,7 @@ export class TransferEngine {
   }
 
   private async claimRound(): Promise<void> {
-    if (!this.running) return;
+    if (!this.running || this.draining) return;
     // Reset any destination account whose 24h window has elapsed, so jobs that
     // were paused at the daily cap become claimable again automatically.
     if (Date.now() - this.resetCheckedAt > RESET_EVERY_MS) {
@@ -884,7 +903,7 @@ export class TransferEngine {
       await this.db.execute(sql`DELETE FROM upload_usage WHERE at < now() - interval '2 days'`).catch(() => undefined);
     }
     this.limit.concurrency = this.maxFiles; // can be changed in Settings
-    while (this.running && Date.now() >= this.holdUntil) {
+    while (this.running && !this.draining && Date.now() >= this.holdUntil) {
       // The places set in Settings take any file; the extra places only small ones,
       // which need little memory and spend their time waiting on requests.
       const big = this.maxFiles - (this.active.size - this.small);
