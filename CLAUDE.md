@@ -22,7 +22,8 @@ clone and gets nothing that was only configured on a machine.
 - Production runs on Hostinger, staging on Contabo. Video editing work also runs
   on Contabo, never on Hostinger.
 - This app: staging https://cloudzcopy.staging.divineleads.io, production https://cloudzcopy.divineleads.io.
-- A push to orbitq deploys staging. Exception: production is still on Railway until its running transfer finishes; there a push to main still deploys.
+- A push to orbitq deploys staging. Production moved to Hostinger on 25-12-2026.
+  Automatic deploy for main is off: start it by hand in Coolify.
 
 ### Build and deploy: auto-push to staging, never build locally
 
