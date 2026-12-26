@@ -8,6 +8,9 @@ export function SiteFooter() {
         <a className="underline hover:text-slate-200" href="/terms.html">Terms of service</a>
         <a className="underline hover:text-slate-200" href="/privacy.html#delete">Delete your data</a>
       </nav>
+      <p className="max-w-4xl mx-auto px-6 pb-6 text-sm text-slate-400">
+        Divine Leads SaaS is operated by GND APPLY GITA WISDOM EDUCATION (OPC) PRIVATE LIMITED.
+      </p>
     </footer>
   );
 }
